@@ -112,6 +112,14 @@ export class HookOrchestrator {
     return this._isInHook;
   }
 
+  /** Whether a beforeInference fan-out would call any server (observe or inject grant). */
+  hasBeforeInferenceServers(): boolean {
+    return this.registry.getAllServers().some((s) =>
+      CapabilityGrant.of(s).has('contextHooks.beforeInference.observe')
+      || INJECT_LEAVES.some((leaf) => CapabilityGrant.of(s).has(leaf.path)),
+    );
+  }
+
   /**
    * Fan out `context/beforeInference` to all capable MCPL servers in parallel.
    *
