@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { JsStore } from '@animalabs/chronicle';
-import type { Membrane, ContentBlock, NormalizedRequest, NormalizedResponse, YieldingStream, DetailedUsage, ToolParameter, ToolResult as MembraneToolResult, ToolResultContentBlock, StreamEvent } from '@animalabs/membrane';
+import type { Membrane, ContentBlock, NormalizedMessage, NormalizedRequest, NormalizedResponse, YieldingStream, DetailedUsage, ToolParameter, ToolResult as MembraneToolResult, ToolResultContentBlock, StreamEvent } from '@animalabs/membrane';
 import { MembraneError } from '@animalabs/membrane';
 import { classifyFailure, retryDecision, MEMBRANE_RETRY_SETTINGS, type RetryClass, type RetrySettings } from '@animalabs/membrane/retry';
 import { deadlineCut, isDeadlineExpiry, resolveInferenceBounds, wholeCallMs, type InferenceBounds } from './inference-bounds.js';
@@ -9935,6 +9935,160 @@ export class AgentFramework {
           this.persistToolResultInlineCap(agentName, null);
         }
         return { tool_result_inline_max_chars: null };
+      },
+    };
+  }
+
+  /**
+   * The tool surfaces a main inference round of `agent` declares: the
+   * request snapshot, the compression tools and the header tools, captured
+   * together before context hooks can refresh tools. Shared by an ordinary
+   * start (startAgentStream) and a private round (openPrivateMainRound).
+   */
+  private activationTools(agent: Agent): {
+    requestSnapshot: InferenceToolSnapshot;
+    compressionTools: import('./types/index.js').ToolDefinition[];
+    tools: import('./types/index.js').ToolDefinition[];
+  } {
+    const requestSnapshot = this.captureInferenceToolSnapshot(agent);
+    // Capture both surfaces together before context hooks can refresh tools.
+    const presentation = this.inspectToolPresentation(agent.name, requestSnapshot);
+    const compressionTools = presentation?.available
+      ?? structuredClone(this.availableToolsForPresentation(agent.name, requestSnapshot));
+    // The tool list: what the agent's presentation advertises, less the
+    // host's own toolsets (the built-in one, servers it has as tabs).
+    const tools = this.headerTools(agent.name, presentation?.advertised ?? compressionTools);
+    return { requestSnapshot, compressionTools, tools };
+  }
+
+  /**
+   * The context injections a main inference round of `agent` gathers:
+   * module gatherContext, then MCPL beforeInference hooks, each scoped to
+   * the agent's channels. Shared by an ordinary start and a private round
+   * (which declines before calling it when any hook server would observe).
+   */
+  private async gatherActivationInjections(agent: Agent, trigger?: InferenceRequest): Promise<ContextInjection[] | undefined> {
+    let injections: ContextInjection[] | undefined;
+    // Module gatherContext (fail-open, per-module timeout — the module's
+    // contextTimeoutMs, else the registry default). Injections are
+    // channel-scoped via scopeInjectionsForAgent, matching the MCPL hook
+    // injections below, so conversation forks don't see cross-channel
+    // content.
+    try {
+      const moduleInjections = this.scopeInjectionsForAgent(
+        agent.name,
+        await this.moduleRegistry.gatherContext(agent.name),
+      );
+      if (moduleInjections.length > 0) {
+        injections = moduleInjections;
+      }
+    } catch (error) {
+      console.error('Module gatherContext error:', error);
+    }
+
+    // MCPL beforeInference hooks (fail-open)
+    if (this.hookOrchestrator) {
+      try {
+        const hookParams = this.buildBeforeInferenceParams(agent, trigger);
+        const hookInjections = this.scopeInjectionsForAgent(
+          agent.name,
+          await this.hookOrchestrator.beforeInference(hookParams, (serverId) => this.channelsForServer(agent.name, serverId)),
+        );
+        if (hookInjections.length > 0) {
+          injections = injections ? [...injections, ...hookInjections] : hookInjections;
+        }
+      } catch (error) {
+        console.error('beforeInference hook error:', error);
+      }
+    }
+
+    return injections;
+  }
+
+  /** Whether any MCPL server would be called (observe or inject) by a beforeInference fan-out. */
+  private hasBeforeInferenceHookServers(): boolean {
+    return this.hookOrchestrator?.hasBeforeInferenceServers() === true;
+  }
+
+  /**
+   * Open a Host-owned private pass on `agentName`'s own main inference
+   * round (opt-in; no ordinary path calls it). It assembles once, through
+   * the same tool, injection and request assembly an ordinary start uses,
+   * as a non-committing compile, and returns that frozen base request with
+   * `send(tail, consume)`: each call takes auxiliary admission (not primary
+   * turn ownership; withdrawn, never parked, while the gate is closed),
+   * rechecks ownership and lifecycle, opens one round of
+   * base plus the caller's private tail through the resident's own opener,
+   * hands the stream to `consume`, and cancels it and releases admission on
+   * every exit. The stream never reaches the framework's stream driver: no
+   * wake, typing, trace, store, delivery, tool dispatch, receipt or
+   * after-turn work. Declined (not substituted) where the ordinary start
+   * would first store an injection, a hook server would observe, the agent
+   * is busy or not idle-stable (Agent.privateRoundDeclined).
+   */
+  async openPrivateMainRound(agentName: string): Promise<
+    | {
+        ok: true;
+        base: NormalizedRequest;
+        /** The compile `base` was assembled from (Agent.assemblePrivateRound): read-only, local, never sent. */
+        compiled: import('./thinking-drops.js').CompiledForRequest;
+        /** The Membrane every round of this pass is sent through (the resident's own). */
+        transport: Membrane;
+        send<T>(tail: readonly NormalizedMessage[], consume: (stream: YieldingStream) => Promise<T>): Promise<T>;
+      }
+    | { ok: false; declined: string }
+  > {
+    const agent = this.agents.get(agentName);
+    if (!agent) return { ok: false, declined: `agent ${agentName} not found` };
+    // This AF instance cannot be restarted after stop() claims it.
+    const owned = (): string | null => this.agents.get(agentName) !== agent ? 'the agent was replaced or removed'
+      : !this.running || this.stopHasBegun() || this.providerAdmissionClosed ? 'the framework is not running or provider admission is closed'
+        : this.quiesced ? 'the host is quiesced'
+          : this.activeTurnTokens.has(agentName) || this.activeStreams.has(agentName) ? 'an ordinary turn is active'
+            : null;
+    const first = owned() ?? (agentName === this.subconsciousAgentName ? 'the subconscious carries a disposition injection' : null)
+      ?? (this.hasBeforeInferenceHookServers() ? 'an MCPL beforeInference hook server would observe the round' : null)
+      ?? agent.privateRoundDeclined();
+    if (first) return { ok: false, declined: first };
+    const { tools, compressionTools } = this.activationTools(agent);
+    let injections = await this.gatherActivationInjections(agent);
+    const afterGather = owned() ?? (this.hasBeforeInferenceHookServers() ? 'an MCPL beforeInference hook server would observe the round' : null);
+    if (afterGather) return { ok: false, declined: afterGather };
+    const plan = this.planInjectionStores(agent, injections);
+    if (plan && plan.rows.length > 0) return { ok: false, declined: 'an ordinary start would first store a changed injection' };
+    if (plan) {
+      const placed = new Set(plan.leftAt);
+      const left = (injections ?? []).filter((_, at) => placed.has(at));
+      injections = left.length > 0 ? left : undefined;
+    }
+    const assembled = await agent.assemblePrivateRound(tools, injections, compressionTools, this.inferenceBounds);
+    if (!assembled.ok) return assembled;
+    const afterAssembly = owned();
+    if (afterAssembly) return { ok: false, declined: afterAssembly };
+    const toolsKey = JSON.stringify(tools);
+    const model = assembled.base.config?.model;
+    return {
+      ok: true,
+      base: assembled.base,
+      compiled: assembled.compiled,
+      transport: assembled.transport,
+      send: <T>(tail: readonly NormalizedMessage[], consume: (stream: YieldingStream) => Promise<T>): Promise<T> => {
+        // Never after a wait: a round that would park at the gate is
+        // withdrawn before it parks, so no send follows ordinary work that
+        // ran meanwhile against this pass's frozen base.
+        if (this.providerGateBlocked(agentName)) {
+          return Promise.reject(new MaintenanceWithdrawnError('private round withdrawn: provider admission would wait'));
+        }
+        return this.withAuxiliaryAdmission(agentName, async () => {
+          const now = owned() ?? (JSON.stringify(this.activationTools(agent).tools) !== toolsKey ? 'the declared tools changed' : null);
+          if (now) throw new MaintenanceWithdrawnError(`private round withdrawn: ${now}`);
+          const stream = assembled.open(tail);
+          try {
+            return await consume(stream);
+          } finally {
+            stream.cancel();
+          }
+        }, typeof model === 'string' ? model : undefined);
       },
     };
   }
@@ -29557,14 +29711,7 @@ export class AgentFramework {
     if (earlyTypingChannel) this.showTurnTyping(routing, earlyTypingChannel);
 
     try {
-      const requestSnapshot = this.captureInferenceToolSnapshot(agent);
-      // Capture both surfaces together before context hooks can refresh tools.
-      const presentation = this.inspectToolPresentation(agent.name, requestSnapshot);
-      const compressionTools = presentation?.available
-        ?? structuredClone(this.availableToolsForPresentation(agent.name, requestSnapshot));
-      // The tool list: what the agent's presentation advertises, less the
-      // host's own toolsets (the built-in one, servers it has as tabs).
-      const tools = this.headerTools(agent.name, presentation?.advertised ?? compressionTools);
+      const { requestSnapshot, compressionTools, tools } = this.activationTools(agent);
 
       // Gather context from modules (pull-based) and MCPL hooks (push-based)
       // Both produce ContextInjection[] that get merged before inference.
@@ -29579,38 +29726,7 @@ export class AgentFramework {
         agent.onCompiledToSend = (messages) => hub.observeCompile(name, messages);
       }
 
-      // Module gatherContext (fail-open, per-module timeout — the module's
-      // contextTimeoutMs, else the registry default). Injections are
-      // channel-scoped via scopeInjectionsForAgent, matching the MCPL hook
-      // injections below, so conversation forks don't see cross-channel
-      // content.
-      try {
-        const moduleInjections = this.scopeInjectionsForAgent(
-          agent.name,
-          await this.moduleRegistry.gatherContext(agent.name),
-        );
-        if (moduleInjections.length > 0) {
-          injections = moduleInjections;
-        }
-      } catch (error) {
-        console.error('Module gatherContext error:', error);
-      }
-
-      // MCPL beforeInference hooks (fail-open)
-      if (this.hookOrchestrator) {
-        try {
-          const hookParams = this.buildBeforeInferenceParams(agent, trigger);
-          const hookInjections = this.scopeInjectionsForAgent(
-            agent.name,
-            await this.hookOrchestrator.beforeInference(hookParams, (serverId) => this.channelsForServer(agent.name, serverId)),
-          );
-          if (hookInjections.length > 0) {
-            injections = injections ? [...injections, ...hookInjections] : hookInjections;
-          }
-        } catch (error) {
-          console.error('beforeInference hook error:', error);
-        }
-      }
+      injections = await this.gatherActivationInjections(agent, trigger);
 
       // An ephemeral watchdog may dispose this Agent while hooks/compile await,
       // and stop() may close provider admission. Do not create a provider
