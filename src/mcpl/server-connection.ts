@@ -11,7 +11,7 @@
 
 import { EventEmitter } from 'node:events';
 
-import { openTransport, STDERR_END_WAIT_MS, type McplTransport, type TransportCloseInfo } from './transport.js';
+import { openTransport, STDERR_END_WAIT_MS, isOperatorOnlyHostCommands, type McplTransport, type TransportCloseInfo } from './transport.js';
 import { maskNegotiatedCapabilities } from './capability-mask.js';
 import { CapabilityGrant, expandAdvertisementShorthand } from './capability-grant.js';
 import { CAPABILITY_DISABLED, boundedForLog, describeCause } from './errors.js';
@@ -462,7 +462,7 @@ export class McplServerConnection extends EventEmitter {
   /** Host-owned per-server authority for host/command (config
    *  allowHostCommands, default false). No capability path exists and the
    *  grant cannot confer it — server params never decide admin authority. */
-  allowHostCommands = false;
+  allowHostCommands: NonNullable<McplServerConfig['allowHostCommands']> = false;
 
   /**
    * The effective capability grant (§5.4) — the sole authorization
@@ -1058,6 +1058,12 @@ export class McplServerConnection extends EventEmitter {
         }
         return true;
       }
+      if (name === 'host-command' && isOperatorOnlyHostCommands(this.allowHostCommands)
+        && (args[0] as { command?: unknown } | undefined)?.command !== 'operator') {
+        const responder = args[1] as { respondError?: (code: number, message: string) => void } | undefined;
+        responder?.respondError?.(CAPABILITY_DISABLED, 'host/command control role accepts only operator');
+        return true;
+      }
       const requiredCap = McplServerConnection.EVENT_TO_REQUIRED_CAPABILITY[name];
       if (requiredCap && !this.grant.has(requiredCap)) {
         const phase = this.policyEstablished ? 'not in the effective grant' : 'initial policy not yet established (§5.3)';
@@ -1275,7 +1281,8 @@ export class McplServerConnection extends EventEmitter {
     connection.droppedCapabilities = droppedCapabilities;
     connection.mcpToolsAdvertised = mcpToolsAdvertised;
     connection.protocolVersion = protocolVersion;
-    connection.allowHostCommands = config.allowHostCommands === true;
+    connection.allowHostCommands = config.allowHostCommands === true || isOperatorOnlyHostCommands(config.allowHostCommands)
+      ? config.allowHostCommands : false;
     connection.requestTimeoutMs = config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
     // Its configuration, which a reconnect reads and every log line of the
@@ -2188,7 +2195,8 @@ export class McplServerConnection extends EventEmitter {
     this.droppedCapabilities = droppedCapabilities;
     this.mcpToolsAdvertised = mcpToolsAdvertised;
     this.protocolVersion = protocolVersion;
-    this.allowHostCommands = this.config?.allowHostCommands === true;
+    this.allowHostCommands = this.config?.allowHostCommands === true || isOperatorOnlyHostCommands(this.config?.allowHostCommands)
+      ? this.config.allowHostCommands : false;
     this.closed = false;
     this.nextRequestId = 1;
     this.pendingRequests.clear();

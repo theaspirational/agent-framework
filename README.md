@@ -996,12 +996,49 @@ await framework.resume();            // throws ResumeBlockedError if the layout 
 Also reachable over HTTP (`POST /quiesce`, `POST /resume`,
 `POST /maintenance/tick`, `GET /hostmode`; options via query string) and as
 `host/command` verbs (`quiesce`, `resume`, `maintain`, `host-status`) from MCPL
-servers granted `allowHostCommands`. The same servers can lift a provider's
+servers granted `allowHostCommands: true`. The same servers can lift a provider's
 stated wait with `release-provider-wait` (`agentName`, optional `model`), as
 `host.releaseProviderWait` does over the WebSocket API, and
 `host.providerWaits` lists the waits that bind. The HTTP host verbs accept an
 optional shared secret (`ApiServerConfig.adminToken`, sent as `x-admin-token`)
 for deployments that front the port with a proxy.
+
+For a connector dedicated to host-owned operator control, configure
+`allowHostCommands: {only: ['operator']}` instead and register:
+
+```typescript
+framework.setHostCommandHandler(async (serverId, params, runBuiltIn) => {
+  // Validate the trusted connector's realm, origin and numeric actor here.
+  // runBuiltIn runs a built-in host/command verb the host chooses, e.g.
+  //   await runBuiltIn({ command: 'unstick', agentName: 'scout' });
+  //   await runBuiltIn({ command: 'unstick-outcome', agentName: 'scout' });
+  return homeControl.handle(serverId, params, runBuiltIn);
+});
+// framework.setHostCommandHandler(null) removes the hook, not the restriction.
+```
+
+Only selected control-role servers reach the hook; all other commands from
+those servers are refused, with no legacy fallback. `listMcplServers()` reports
+their `allowHostCommands` as `'operator-only'`. Boolean `true` retains
+only the existing built-in surface; omitted/false config still denies commands.
+Delivery and tool replies remain live while quiesced, outside chat ingestion
+and model wakes. The hook receives the connection's `serverId` separately and
+passes params unchanged:
+`{command: 'operator', text, senderId, messageId, stream, streamId, topic, timestamp, realm}`.
+`senderId` is numeric; `realm` is the lowercased HTTPS origin of the Zulip server
+the connector authenticated to, without a path. These remain connector-reported:
+AF does not authorise actors or validate realms, freshness, grammar or deduplication.
+The host must fail closed on missing/mismatched realm, origin or actor.
+
+The hook's third argument, `runBuiltIn(params)`, runs one built-in verb
+(`unstick`, `unstick-outcome`, `nudge`, `undo`, `hide`, `quiesce`, `resume`,
+`maintain`, `host-status`, `marks`, `release-provider-wait`) with the same
+checks and answers an `allowHostCommands: true` server gets, attributed to the
+hook's `serverId`. It is the only public way to run `unstick` and await its
+outcome; it exists only inside the hook, so no server's own authority changes.
+An `unstick` given a `channelId` posts its report to that channel through the
+control server's `send_message`; omit it to answer only via `unstick-outcome`.
+Once `stop()` has begun it answers `{ok: false, error: 'host is stopping'}`.
 
 ### Live surgery and Discord awareness marks
 
