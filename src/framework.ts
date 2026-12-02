@@ -9853,6 +9853,15 @@ export class AgentFramework {
           const now = owned() ?? (JSON.stringify(this.activationTools(agent).tools) !== toolsKey ? 'the declared tools changed' : null);
           if (now) throw new MaintenanceWithdrawnError(`private round withdrawn: ${now}`);
           const stream = assembled.open(tail);
+          // The hold can end synchronously inside the opener (a release or
+          // stop reached from the transport), before the stream is in flight
+          // where its end would have cancelled it. Checked at the hand-off:
+          // the stream is cancelled here, once, contained as the hold's own
+          // cancel is, and the send is withdrawn without entering `consume`.
+          if (ownHold?.ended !== undefined) {
+            this.cancelPrivatePassStream(agentName, ownHold.ended, stream, true);
+            throw new MaintenanceWithdrawnError(`private round withdrawn: the private pass hold ended (${ownHold.ended})`);
+          }
           if (ownHold) ownHold.inFlight = stream;
           try {
             return await consume(stream);
@@ -9894,17 +9903,30 @@ export class AgentFramework {
     const stream = hold.inFlight;
     hold.inFlight = undefined;
     hold.controller.abort(new MaintenanceWithdrawnError(`private pass hold ended: ${reason}`));
-    if (!stream) return undefined;
+    return stream ? this.cancelPrivatePassStream(agentName, reason, stream) : undefined;
+  }
+
+  /**
+   * Try a held private round's stream's cancel, best effort (endPrivatePassHold,
+   * and a send whose hold ended inside its opener): one that throws is logged
+   * and alerted, not thrown, and returned for stop() to keep.
+   */
+  private cancelPrivatePassStream(
+    agentName: string, reason: string, stream: YieldingStream, atHandOff = false,
+  ): { error: unknown } | undefined {
     try {
       stream.cancel();
       return undefined;
     } catch (error) {
       try {
+        const after = atHandOff
+          ? ['the stream may run on, unread (its send was withdrawn before its consumer)', 'that stream may run on, unread']
+          : ['the stream may run on; its consumer is not stopped', "that stream may run on until the Host's consumer settles"];
         console.error(`[private-pass] ${agentName}: the hold ended (${reason}), but its round's stream's cancel threw, so ` +
-          `the stream may run on; its consumer is not stopped: ${describeFailureWithFrames(error)}`);
+          `${after[0]}: ${describeFailureWithFrames(error)}`);
         this.opsAlert('private-pass-cancel-failed', agentName,
-          `${agentName}'s held private pass ended (${reason}), and later sends are fenced, but the cancel of its round in ` +
-          `flight threw, so that stream may run on until the Host's consumer settles: ${describeFailure(error)}`,
+          `${agentName}'s held private pass ended (${reason}), and later sends are fenced, but the cancel of its round ` +
+          `${atHandOff ? 'as it was opened' : 'in flight'} threw, so ${after[1]}: ${describeFailure(error)}`,
           { data: { reason } });
       } catch { /* reporting is best effort too */ }
       return { error };
