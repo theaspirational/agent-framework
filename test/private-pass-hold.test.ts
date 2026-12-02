@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { NormalizedMessage, NormalizedRequest, YieldingStream } from '@animalabs/membrane';
-import { AgentFramework } from '../src/index.js';
+import { AgentFramework, PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS } from '../src/index.js';
 import type { InferenceRequest, Module, ProcessEvent } from '../src/index.js';
 import { HeldStream, MockMembrane, createMockResponse } from './helpers/mock-membrane.js';
 
@@ -79,12 +79,12 @@ describe('private pass hold on ordinary starts (openPrivateMainRound holdOrdinar
     }
   });
 
-  async function boot(agents: Array<{ name: string; primaryWaitsForAuxiliary?: boolean }> = [{ name: 'scout' }]): Promise<AgentFramework> {
+  async function boot(agents: Array<{ name: string; primaryWaitsForAuxiliary?: boolean }> = [{ name: 'scout' }], extra: Module[] = []): Promise<AgentFramework> {
     framework = await AgentFramework.create({
       storePath: join(tempDir, 'test.chronicle'),
       membrane: membrane.asMembrane(),
       agents: agents.map((a) => ({ model: 'test-model', systemPrompt: `You are ${a.name}.`, ...a })),
-      modules: [ingress],
+      modules: [ingress, ...extra],
       syncIntervalMs: 0,
     });
     framework.start();
@@ -223,10 +223,168 @@ describe('private pass hold on ordinary starts (openPrivateMainRound holdOrdinar
     first.hold.release();
   });
 
-  it('rejects an unbounded hold', async () => {
+  it('rejects an unbounded hold, or a timeout outside Node\'s timer range, before taking it', async () => {
     const f = await boot();
-    await assert.rejects(f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs: Infinity } }), RangeError);
-    await assert.rejects(f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs: 0 } }), RangeError);
+    for (const timeoutMs of [Infinity, 0, -1, NaN, 1.5, 2_147_483_648, '100' as unknown as number]) {
+      await assert.rejects(f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs } }), RangeError, `timeoutMs ${String(timeoutMs)}`);
+    }
+    // Nothing was taken: the largest supported timeout opens a hold at once.
+    const warnings: string[] = [];
+    const onWarning = (w: Error): void => { warnings.push(w.name); };
+    process.on('warning', onWarning);
+    try {
+      assert.equal(PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS, 2_147_483_647);
+      const pass = await f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs: PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS } });
+      assert.ok(pass.ok && pass.hold, pass.ok ? '' : pass.declined);
+      await sleep(20);
+      assert.equal(pass.hold.signal.aborted, false, 'the largest timeout is honoured, not clamped to 1ms');
+      pass.hold.release();
+      const shortest = await f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs: 1 } });
+      assert.ok(shortest.ok && shortest.hold);
+      await until(() => shortest.hold!.signal.aborted, 'the 1ms hold to time out');
+    } finally {
+      process.off('warning', onWarning);
+    }
+    assert.ok(!warnings.includes('TimeoutOverflowWarning'), 'no timer overflow');
+  });
+
+  it('a timeout whose stream cancel throws is contained: the hold ends, later sends are fenced, other work goes on, and the consumer is not claimed stopped', async () => {
+    const f = await boot([{ name: 'scout' }, { name: 'other' }]);
+    const i = f as unknown as Internals;
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown): void => { uncaught.push(error); };
+    process.on('uncaughtException', onUncaught);
+    const errors: string[] = [];
+    console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
+    try {
+      const pass = await f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs: 100 } });
+      assert.ok(pass.ok && pass.hold);
+      membrane.pushResponse(createMockResponse([{ type: 'tool_use', id: 'toolu_x', name: 'noop', input: {} }], 'tool_use'));
+      let cancels = 0;
+      let live: YieldingStream | undefined;
+      const streamYielding = membrane.streamYielding.bind(membrane);
+      membrane.streamYielding = (request, options) => {
+        const stream = streamYielding(request, options);
+        if (!isPrivate(request)) return stream;
+        live = stream;
+        const cancel = stream.cancel.bind(stream);
+        stream.cancel = () => {
+          cancels++;
+          if (cancels === 1) throw new Error('adapter cancel failed');
+          cancel();
+        };
+        return stream;
+      };
+      let entered!: () => void;
+      const reading = new Promise<void>((r) => { entered = r; });
+      let settled = false;
+      const sent = pass.send(tail(1), async (stream) => {
+        for await (const event of stream) if (event.type === 'tool-calls') entered();
+        return 'consumer settled';
+      }).finally(() => { settled = true; });
+      await reading;
+
+      await until(() => pass.hold!.signal.aborted, 'the hold to time out');
+      await sleep(20);
+      assert.equal(cancels, 1, 'the cancel was tried once, and threw');
+      assert.deepEqual(uncaught, [], 'the adapter error did not escape the timer');
+      assert.ok(errors.some((e) => /private-pass.*cancel threw/.test(e) && /adapter cancel failed/.test(e)), 'the failure was logged');
+      await assert.rejects(pass.send(tail(2), drain), /hold ended \(timed out after 100ms\)/, 'later sends are fenced');
+      assert.equal(privateCalls().length, 1);
+
+      // The process and unrelated work go on.
+      membrane.pushResponse(createMockResponse([{ type: 'text', text: 'other answers' }]));
+      i.pendingRequests.push({ agentName: 'other', reason: 'mcpl:channel-incoming', source: 'test', timestamp: Date.now() });
+      await until(() => ordinaryCalls().some((r) => JSON.stringify(r).includes('You are other.')), 'the unrelated resident to start');
+
+      // Ending the hold did not stop or join the consumer: its stream went on.
+      assert.equal(settled, false, 'the consumer is still reading the stream whose cancel failed');
+      live!.cancel();
+      assert.equal(await sent, 'consumer settled');
+      assert.deepEqual(uncaught, []);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+  });
+
+  it('release() with a stream whose cancel throws does not throw: the hold ends and later sends are fenced', async () => {
+    const f = await boot();
+    const pass = await f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs: 10_000 } });
+    assert.ok(pass.ok && pass.hold);
+    membrane.pushResponse(createMockResponse([{ type: 'tool_use', id: 'toolu_x', name: 'noop', input: {} }], 'tool_use'));
+    let live: YieldingStream | undefined;
+    const streamYielding = membrane.streamYielding.bind(membrane);
+    membrane.streamYielding = (request, options) => {
+      const stream = streamYielding(request, options);
+      live = stream;
+      const cancel = stream.cancel.bind(stream);
+      let thrown = false;
+      stream.cancel = () => { if (!thrown) { thrown = true; throw new Error('adapter cancel failed'); } cancel(); };
+      return stream;
+    };
+    let entered!: () => void;
+    const reading = new Promise<void>((r) => { entered = r; });
+    const sent = pass.send(tail(1), async (stream) => {
+      for await (const event of stream) if (event.type === 'tool-calls') entered();
+      return 'done';
+    });
+    await reading;
+    assert.doesNotThrow(() => pass.hold!.release());
+    assert.equal(pass.hold.signal.aborted, true);
+    await assert.rejects(pass.send(tail(2), drain), /hold ended \(released\)/);
+    live!.cancel();
+    assert.equal(await sent, 'done');
+  });
+
+  it('a held pass sends one round at a time: a send while an earlier one is unsettled is refused before the transport', async () => {
+    const f = await boot();
+    const pass = await f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs: 10_000 } });
+    assert.ok(pass.ok && pass.hold);
+    membrane.pushResponse(createMockResponse([{ type: 'tool_use', id: 'toolu_x', name: 'noop', input: {} }], 'tool_use'));
+    let entered!: () => void;
+    const reading = new Promise<void>((r) => { entered = r; });
+    let finish!: () => void;
+    const finishing = new Promise<void>((r) => { finish = r; });
+    const first = pass.send(tail(1), async (stream) => {
+      for await (const event of stream) {
+        if (event.type === 'tool-calls') { entered(); break; }
+      }
+      await finishing;
+      return 'first';
+    });
+    // In the gap while the first is admitted and opened…
+    await assert.rejects(pass.send(tail(2), drain), /one round at a time/);
+    await reading;
+    // …and while its consumer runs.
+    await assert.rejects(pass.send(tail(3), drain), /one round at a time/);
+    assert.equal(privateCalls().length, 1, 'only the first reached the transport');
+    finish();
+    assert.equal(await first, 'first');
+    // Once settled, the next goes; a consumer that fails frees the slot too.
+    await assert.rejects(pass.send(tail(4), async () => { throw new Error('consumer failed'); }), /consumer failed/);
+    await pass.send(tail(5), drain);
+    assert.equal(privateCalls().length, 3);
+    pass.hold.release();
+  });
+
+  it('a throw while the held pass is prepared, after the hold is taken, ends it', async () => {
+    let schema: Record<string, unknown> = { type: 'object', properties: {} };
+    const tooling: Module = {
+      name: 'tooling',
+      async start() {},
+      async stop() {},
+      getTools() { return [{ name: 'probe', description: 'inert', inputSchema: schema }]; },
+      async handleToolCall() { return { success: false, isError: true, error: 'none' }; },
+      async onProcess() { return {}; },
+    } as unknown as Module;
+    const f = await boot([{ name: 'scout' }], [tooling]);
+    // A schema JSON can't carry: the tools fingerprint throws after the hold is taken.
+    schema = { type: 'object', properties: { n: { type: 'integer', default: 1n } } };
+    await assert.rejects(f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs: 10_000 } }), TypeError);
+    schema = { type: 'object', properties: {} };
+    const next = await f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs: 10_000 } });
+    assert.ok(next.ok && next.hold, next.ok ? '' : `the failed open left its hold behind: ${next.declined}`);
+    next.hold.release();
   });
 
   it('without the option nothing changes: a wake in the gap starts, and the next send is withdrawn', async () => {
@@ -254,5 +412,13 @@ describe('private pass hold on ordinary starts (openPrivateMainRound holdOrdinar
       releaseOrdinary();
     }
     assert.equal(privateCalls().length, 1);
+  });
+
+  it('without the option overlapping sends are not refused (unchanged)', async () => {
+    const f = await boot();
+    const pass = await f.openPrivateMainRound('scout');
+    assert.ok(pass.ok);
+    await Promise.all([pass.send(tail(1), drain), pass.send(tail(2), drain)]);
+    assert.equal(privateCalls().length, 2);
   });
 });

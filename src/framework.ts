@@ -3301,7 +3301,9 @@ export interface PrivateMainRoundOptions {
    * a turn is alive or on its way), it requeues the resident's wakes at the
    * scheduler's busy test, unchanged, until it ends: on `hold.release()`, at
    * `timeoutMs` after it was taken, at stop(), or when the open declines or
-   * throws. Bounded: `timeoutMs` is required.
+   * throws. Bounded: `timeoutMs` is required, an integer number of ms from 1
+   * to PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS (Node's timer range); anything else
+   * throws a RangeError before the hold or any ownership is taken.
    */
   holdOrdinaryStarts?: { timeoutMs: number };
 }
@@ -3310,9 +3312,16 @@ export interface PrivateMainRoundOptions {
 export interface PrivatePassHoldHandle {
   /**
    * Aborts when the hold ends, whyever (release, timeout, stop, decline).
-   * After it aborts, `send` rejects, and a round in flight has had its stream
-   * cancelled; the Host must check it before any effect its consumer would
-   * still make (a read already taken, a write) and make none once aborted.
+   * After it aborts, `send` rejects, and the cancel of a round in flight has
+   * been tried: best effort, as a stream whose cancel throws may run on (the
+   * failure is logged and alerted, not thrown). Neither the abort nor the
+   * cancel joins or stops the round's consumer: the Host must check the
+   * signal before any effect its consumer would still make (a read already
+   * taken, a write) and make none once aborted.
+   *
+   * A held pass sends one round at a time: a `send` made while an earlier
+   * one has not settled (admission, open, or its consumer still running) is
+   * rejected before anything reaches the transport.
    */
   readonly signal: AbortSignal;
   /** End the hold now (idempotent); call it on every exit: success, decline, failure, cancel. */
@@ -3328,9 +3337,14 @@ interface PrivatePassHold {
   timer?: ReturnType<typeof setTimeout>;
   /** Why it ended, once it has. */
   ended?: string;
-  /** The private round's stream open now, if any: cancelled when the hold ends. */
+  /** The private round's stream open now, if any: its cancel is tried when the hold ends. */
   inFlight?: YieldingStream;
+  /** A send of this pass has been made and has not settled (one at a time). */
+  sending?: boolean;
 }
+
+/** The longest hold openPrivateMainRound takes: Node's largest timer delay (2^31 - 1 ms). */
+export const PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS = 2_147_483_647;
 
 interface LocalProviderGate {
   primaryDepth: number;
@@ -6889,7 +6903,13 @@ export class AgentFramework {
     this.providerAdmissionClosed = true;
     // A held private pass ends with admission: its next send is fenced, and
     // a round in flight is cancelled (its consumer still settles).
-    for (const [name, hold] of [...(this.privatePassHolds ?? [])]) step(() => this.endPrivatePassHold(name, hold, 'the framework is stopping'));
+    // A cancel that throws is kept among stop()'s errors, as for any step.
+    for (const [name, hold] of [...(this.privatePassHolds ?? [])]) {
+      step(() => {
+        const cancelFailed = this.endPrivatePassHold(name, hold, 'the framework is stopping');
+        if (cancelFailed !== undefined) throw cancelFailed.error;
+      });
+    }
     for (const wake of [...this.retryWaitWakers]) step(wake);
     this.guardSpillsClosed = false;
     step(() => this.queue.close());
@@ -10100,8 +10120,9 @@ export class AgentFramework {
     | { ok: false; declined: string }
   > {
     const holdTimeoutMs = options.holdOrdinaryStarts?.timeoutMs;
-    if (options.holdOrdinaryStarts && !(typeof holdTimeoutMs === 'number' && Number.isFinite(holdTimeoutMs) && holdTimeoutMs > 0)) {
-      throw new RangeError(`openPrivateMainRound: holdOrdinaryStarts.timeoutMs must be a positive finite number of ms, got ${String(holdTimeoutMs)}`);
+    if (options.holdOrdinaryStarts
+      && !(Number.isInteger(holdTimeoutMs) && holdTimeoutMs! >= 1 && holdTimeoutMs! <= PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS)) {
+      throw new RangeError(`openPrivateMainRound: holdOrdinaryStarts.timeoutMs must be an integer number of ms from 1 to ${PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS}, got ${String(holdTimeoutMs)}`);
     }
     const agent = this.agents.get(agentName);
     if (!agent) return { ok: false, declined: `agent ${agentName} not found` };
@@ -10128,35 +10149,54 @@ export class AgentFramework {
             : null;
       if (taken) return { ok: false, declined: taken };
       const held: PrivatePassHold = { agent, controller: new AbortController() };
-      held.timer = setTimeout(() => this.endPrivatePassHold(agentName, held, `timed out after ${holdTimeoutMs}ms`), holdTimeoutMs);
-      held.timer.unref?.();
       this.privatePassHolds.set(agentName, held);
       hold = held;
+    }
+    // From here every exit that hands no pass out ends the hold: a decline,
+    // or anything thrown while the pass is prepared (gathering, assembly,
+    // the tools fingerprint, the hand-out itself).
+    try {
+      return await this.preparePrivateMainRound(agentName, agent, hold, holdTimeoutMs, owned);
+    } catch (error) {
+      if (hold) this.endPrivatePassHold(agentName, hold, 'its preparation failed');
+      throw error;
+    }
+  }
+
+  /** openPrivateMainRound after its checks (and its hold, if asked for, is taken). */
+  private async preparePrivateMainRound(
+    agentName: string, agent: Agent, hold: PrivatePassHold | undefined, holdTimeoutMs: number | undefined,
+    owned: () => string | null,
+  ): Promise<Awaited<ReturnType<AgentFramework['openPrivateMainRound']>>> {
+    if (hold) {
+      const held = hold;
+      // The timer has no caller to take an error: the end it runs contains
+      // its stream's cancel (endPrivatePassHold), and this catch anything else.
+      held.timer = setTimeout(() => {
+        try {
+          this.endPrivatePassHold(agentName, held, `timed out after ${holdTimeoutMs}ms`);
+        } catch (error) {
+          console.error(`[private-pass] ${agentName}: ending the hold at its timeout threw: ${describeFailureWithFrames(error)}`);
+        }
+      }, holdTimeoutMs);
+      held.timer.unref?.();
     }
     const decline = (declined: string): { ok: false; declined: string } => {
       if (hold) this.endPrivatePassHold(agentName, hold, `declined: ${declined}`);
       return { ok: false, declined };
     };
-    let assembled: Awaited<ReturnType<Agent['assemblePrivateRound']>>;
-    let tools: import('./types/index.js').ToolDefinition[];
-    try {
-      const surfaces = this.activationTools(agent);
-      tools = surfaces.tools;
-      let injections = await this.gatherActivationInjections(agent);
-      const afterGather = owned() ?? (this.hasBeforeInferenceHookServers() ? 'an MCPL beforeInference hook server would observe the round' : null);
-      if (afterGather) return decline(afterGather);
-      const plan = this.planInjectionStores(agent, injections);
-      if (plan && plan.rows.length > 0) return decline('an ordinary start would first store a changed injection');
-      if (plan) {
-        const placed = new Set(plan.leftAt);
-        const left = (injections ?? []).filter((_, at) => placed.has(at));
-        injections = left.length > 0 ? left : undefined;
-      }
-      assembled = await agent.assemblePrivateRound(tools, injections, surfaces.compressionTools, this.inferenceBounds);
-    } catch (error) {
-      if (hold) this.endPrivatePassHold(agentName, hold, 'its assembly failed');
-      throw error;
+    const { tools, compressionTools } = this.activationTools(agent);
+    let injections = await this.gatherActivationInjections(agent);
+    const afterGather = owned() ?? (this.hasBeforeInferenceHookServers() ? 'an MCPL beforeInference hook server would observe the round' : null);
+    if (afterGather) return decline(afterGather);
+    const plan = this.planInjectionStores(agent, injections);
+    if (plan && plan.rows.length > 0) return decline('an ordinary start would first store a changed injection');
+    if (plan) {
+      const placed = new Set(plan.leftAt);
+      const left = (injections ?? []).filter((_, at) => placed.has(at));
+      injections = left.length > 0 ? left : undefined;
     }
+    const assembled = await agent.assemblePrivateRound(tools, injections, compressionTools, this.inferenceBounds);
     if (!assembled.ok) return decline(assembled.declined);
     const afterAssembly = owned();
     if (afterAssembly) return decline(afterAssembly);
@@ -10179,7 +10219,15 @@ export class AgentFramework {
         if (this.providerGateBlocked(agentName)) {
           return Promise.reject(new MaintenanceWithdrawnError('private round withdrawn: provider admission would wait'));
         }
-        return this.withAuxiliaryAdmission(agentName, async () => {
+        // One round at a time: the hold tries the cancel of one stream in
+        // flight, so a second send while the first is unsettled (waiting for
+        // admission, opening, or its consumer still running) is refused here,
+        // before it reaches the transport.
+        if (ownHold?.sending) {
+          return Promise.reject(new Error('private round refused: an earlier send of this held pass has not settled (a held pass sends one round at a time)'));
+        }
+        if (ownHold) ownHold.sending = true;
+        const sent = this.withAuxiliaryAdmission(agentName, async () => {
           const now = owned() ?? (JSON.stringify(this.activationTools(agent).tools) !== toolsKey ? 'the declared tools changed' : null);
           if (now) throw new MaintenanceWithdrawnError(`private round withdrawn: ${now}`);
           const stream = assembled.open(tail);
@@ -10191,12 +10239,13 @@ export class AgentFramework {
             stream.cancel();
           }
         }, typeof model === 'string' ? model : undefined);
+        return ownHold ? sent.finally(() => { ownHold.sending = false; }) : sent;
       },
       ...(ownHold
         ? {
             hold: {
               signal: ownHold.controller.signal,
-              release: () => this.endPrivatePassHold(agentName, ownHold, 'released'),
+              release: () => { this.endPrivatePassHold(agentName, ownHold, 'released'); },
             },
           }
         : {}),
@@ -10205,20 +10254,39 @@ export class AgentFramework {
 
   /**
    * End a held private pass, once: later sends are fenced (owned() reads
-   * `ended`), the hold's signal aborts with the reason, a private round in
-   * flight has its stream cancelled, and the resident's requeued wakes start
-   * at the scheduler's next pass. Its consumer is not stopped: the Host's own
-   * reads and writes after this are its own to fence (on the signal).
+   * `ended`), it leaves the map, so the resident's requeued wakes start at
+   * the scheduler's next pass, the hold's signal aborts with the reason, and
+   * the cancel of a private round in flight is tried. That cancel is best
+   * effort: one that throws is logged and alerted, not thrown (the timeout
+   * has no caller to take it, and a release on the Host's exit path should
+   * not fail), and returned for stop() to keep. A failed cancel may leave the
+   * stream running; either way the round's consumer is not stopped or
+   * joined: the Host's own reads and writes after this are its own to fence
+   * (on the signal).
    */
-  private endPrivatePassHold(agentName: string, hold: PrivatePassHold, reason: string): void {
-    if (hold.ended !== undefined) return;
+  private endPrivatePassHold(agentName: string, hold: PrivatePassHold, reason: string): { error: unknown } | undefined {
+    if (hold.ended !== undefined) return undefined;
     hold.ended = reason;
     if (hold.timer !== undefined) clearTimeout(hold.timer);
     if (this.privatePassHolds.get(agentName) === hold) this.privatePassHolds.delete(agentName);
-    hold.controller.abort(new MaintenanceWithdrawnError(`private pass hold ended: ${reason}`));
     const stream = hold.inFlight;
     hold.inFlight = undefined;
-    stream?.cancel();
+    hold.controller.abort(new MaintenanceWithdrawnError(`private pass hold ended: ${reason}`));
+    if (!stream) return undefined;
+    try {
+      stream.cancel();
+      return undefined;
+    } catch (error) {
+      try {
+        console.error(`[private-pass] ${agentName}: the hold ended (${reason}), but its round's stream's cancel threw, so ` +
+          `the stream may run on; its consumer is not stopped: ${describeFailureWithFrames(error)}`);
+        this.opsAlert('private-pass-cancel-failed', agentName,
+          `${agentName}'s held private pass ended (${reason}), and later sends are fenced, but the cancel of its round in ` +
+          `flight threw, so that stream may run on until the Host's consumer settles: ${describeFailure(error)}`,
+          { data: { reason } });
+      } catch { /* reporting is best effort too */ }
+      return { error };
+    }
   }
 
   private captureInferenceToolSnapshot(agent: Agent): InferenceToolSnapshot {
