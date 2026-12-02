@@ -14,3 +14,7 @@
     escaping (at a timeout it used to throw from the timer). Neither the abort
     nor the cancel stops or waits for the Host's consumer; the Host checks the
     signal before any effect.
+  - A hold that ends while a send's stream is being opened (a release or
+    stop reached from inside the transport) withdraws that send: the new
+    stream's cancel is tried the same best-effort way, and the consumer is
+    never called.

@@ -166,6 +166,52 @@ describe('private pass hold on ordinary starts (openPrivateMainRound holdOrdinar
     assert.equal(result.abortedAtEnd, true, 'the consumer can see the fence before any late effect');
   });
 
+  for (const cancelThrows of [false, true]) {
+    it(`a hold that ends synchronously inside the opener withdraws the send: the stream is cancelled once${cancelThrows ? ' (a throwing cancel contained)' : ''}, the consumer is never entered, and admission is released`, async () => {
+      const f = await boot();
+      const i = f as unknown as Internals & { providerGate(name: string): { auxiliaryInFlight: number } };
+      const errors: string[] = [];
+      console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
+      const pass = await f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs: 10_000 } });
+      assert.ok(pass.ok && pass.hold);
+      membrane.pushResponse(createMockResponse([{ type: 'tool_use', id: 'toolu_x', name: 'noop', input: {} }], 'tool_use'));
+      let cancels = 0;
+      let realCancel: (() => void) | undefined;
+      const streamYielding = membrane.streamYielding.bind(membrane);
+      membrane.streamYielding = (request, options) => {
+        const stream = streamYielding(request, options);
+        if (!isPrivate(request)) return stream;
+        const cancel = stream.cancel.bind(stream);
+        realCancel = cancel;
+        stream.cancel = () => {
+          cancels++;
+          if (cancelThrows) throw new Error('adapter cancel failed');
+          cancel();
+        };
+        // The hold ends synchronously inside the opener, before the stream is handed out.
+        pass.hold!.release();
+        return stream;
+      };
+      // A consumer that returns at once (it would otherwise read a stream nobody cancelled).
+      let entered: { aborted: boolean; cancelsBefore: number } | undefined;
+      await assert.rejects(
+        pass.send(tail(1), async () => { entered = { aborted: pass.hold!.signal.aborted, cancelsBefore: cancels }; return 0; }),
+        (error: Error) => error.name === 'MaintenanceWithdrawnError' && /hold ended \(released\)/.test(error.message),
+      );
+      assert.ok(realCancel, 'the opener ran');
+      assert.equal(entered, undefined, 'the consumer was not entered with a stream whose hold had ended');
+      assert.equal(cancels, 1, 'the stream was cancelled once (no double cancel)');
+      assert.equal(pass.hold.signal.aborted, true);
+      assert.equal(i.providerGate('scout').auxiliaryInFlight, 0, 'auxiliary admission was released');
+      if (cancelThrows) {
+        assert.ok(errors.some((e) => /private-pass.*cancel threw/.test(e) && /adapter cancel failed/.test(e)), 'the cancel failure was logged');
+        realCancel!(); // the stream the failed cancel left running
+      }
+      await assert.rejects(pass.send(tail(2), drain), /hold ended \(released\)/, 'later sends are fenced');
+      assert.equal(privateCalls().length, 1);
+    });
+  }
+
   it('an ordinary start that acquired admission first wins: the hold is declined, and the start runs', async () => {
     const f = await boot([{ name: 'scout', primaryWaitsForAuxiliary: true }]);
     const i = f as unknown as Internals;
