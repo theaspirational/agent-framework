@@ -1,0 +1,255 @@
+/**
+ * A context strategy's opt-in admission of an ordinary turn's assembled
+ * request (assembled-admission.ts): asked after assembly and before the
+ * stream is opened. A refusal parks the turn in the existing budget hold
+ * (no error policy, no retry, no exhaustion), its wake kept; once the hold
+ * releases, the turn starts again and is asked again. Without the hook, and
+ * for a Host's private rounds, nothing changes. Offline: a fake transport
+ * (MockMembrane) records every stream opened.
+ */
+import { describe, it, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassthroughStrategy } from '@animalabs/context-manager';
+import type { ContentBlock, NormalizedMessage, NormalizedRequest, YieldingStream } from '@animalabs/membrane';
+import { AgentFramework, AssembledRequestRefusedError } from '../src/index.js';
+import type { AssembledRequestAdmission, Module, ProcessEvent, TraceEvent } from '../src/index.js';
+import { createMockResponse, MockMembrane } from './helpers/mock-membrane.js';
+
+const text = (t: string): ContentBlock => ({ type: 'text', text: t } as ContentBlock);
+const TAIL = 'PRIVATE-TAIL';
+const isPrivate = (r: NormalizedRequest): boolean => JSON.stringify(r.messages ?? []).includes(TAIL);
+
+async function until(cond: () => boolean, what: string, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+const ingress: Module = {
+  name: 'ingress',
+  async start() {},
+  async stop() {},
+  getTools() { return []; },
+  async handleToolCall() { return { success: false, isError: true, error: 'none' }; },
+  async onProcess(event: ProcessEvent) {
+    return event.type === 'external-message'
+      ? { addMessages: [{ participant: 'User', content: (event as { content: unknown }).content }], requestInference: true }
+      : {};
+  },
+} as unknown as Module;
+
+/** The strategy's side: its verdict, what it was asked, and whether its
+ *  context reports compression pending (the pressure it refuses for). */
+interface Admission {
+  verdict: (request: Readonly<NormalizedRequest>) => AssembledRequestAdmission;
+  asked: NormalizedRequest[];
+  pressure: boolean;
+}
+
+describe('assembled ordinary request admission (strategy admitAssembledRequest)', () => {
+  let tempDir: string;
+  let membrane: MockMembrane;
+  let framework: AgentFramework | undefined;
+  let policyErrors: Error[];
+  let traces: TraceEvent[];
+  const quiet = { log: console.log, error: console.error, warn: console.warn };
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'assembled-admission-'));
+    membrane = new MockMembrane();
+    policyErrors = [];
+    traces = [];
+    console.log = () => {}; console.error = () => {}; console.warn = () => {};
+  });
+  afterEach(async () => {
+    try { await framework?.stop(); } finally {
+      framework = undefined;
+      Object.assign(console, quiet);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  /** One resident whose strategy has the hook when `admission` is given. */
+  async function boot(admission?: Admission, policyRetries = 0): Promise<AgentFramework> {
+    const strategy = new PassthroughStrategy();
+    if (admission) {
+      (strategy as unknown as { admitAssembledRequest: unknown }).admitAssembledRequest =
+        (request: NormalizedRequest, context: { agentName: string }) => {
+          assert.equal(context.agentName, 'scout');
+          admission.asked.push(structuredClone(request));
+          return admission.verdict(request);
+        };
+    }
+    framework = await AgentFramework.create({
+      storePath: join(tempDir, 'store'),
+      membrane: membrane.asMembrane(),
+      agents: [{ name: 'scout', model: 'test-model', systemPrompt: 'You are scout.', strategy }],
+      modules: [ingress],
+      syncIntervalMs: 0,
+      maintenanceIntervalMs: 50,
+      errorPolicy: {
+        maxRetries: policyRetries,
+        onInferenceError: (error: Error, _agent: string, attempt: number) => {
+          policyErrors.push(error);
+          return attempt < policyRetries ? { retry: true, delayMs: 0 } : { retry: false };
+        },
+      },
+    });
+    framework.onTrace((e) => traces.push(e));
+    if (admission) {
+      // The pressure a strategy refuses for reads as compression pending,
+      // which is what lets the budget hold take the refusal and keep it.
+      const cm = framework.getAgent('scout')!.getContextManager() as unknown as { isReady(): boolean };
+      cm.isReady = () => !admission.pressure;
+    }
+    framework.start();
+    return framework;
+  }
+  const send = (f: AgentFramework, body: string) => f.pushEvent({
+    type: 'external-message', source: 'test', content: [text(body)], metadata: {}, triggerInference: true,
+  } as unknown as ProcessEvent);
+  const of = (type: string) => traces.filter((e) => e.type === type) as unknown as Array<Record<string, unknown>>;
+  const ordinaryCalls = (): NormalizedRequest[] => membrane.calls.filter((r) => !isPrivate(r));
+  const stored = (f: AgentFramework) => JSON.stringify(f.getAgent('scout')!.getContextManager().getAllMessages());
+  const holdOf = (f: AgentFramework) => (f.healthSnapshot() as { agents: Array<{ name: string; budgetHold: Record<string, unknown> | null }> })
+    .agents.find((a) => a.name === 'scout')?.budgetHold ?? null;
+
+  it('sends an admitted request as asked: the hook sees the assembled system, tools and messages the transport gets', async () => {
+    const admission: Admission = { verdict: () => ({ admitted: true }), asked: [], pressure: false };
+    const f = await boot(admission);
+    membrane.pushResponse(createMockResponse([text('admitted reply')]));
+    send(f, 'hello admitted');
+    await until(() => of('inference:completed').length === 1, 'the admitted turn to complete');
+    assert.equal(admission.asked.length, 1, 'asked once, for the one start');
+    assert.equal(ordinaryCalls().length, 1, 'one request reached the transport');
+    const sent = ordinaryCalls()[0]!;
+    assert.deepEqual(admission.asked[0]!.messages, sent.messages, 'the hook saw the messages that were sent');
+    assert.deepEqual(admission.asked[0]!.system, sent.system, 'and the system prompt');
+    assert.deepEqual(admission.asked[0]!.tools, sent.tools, 'and the tools');
+    assert.ok(JSON.stringify(admission.asked[0]!.messages).includes('hello admitted'));
+    assert.deepEqual(of('inference:held'), []);
+    assert.deepEqual(policyErrors, []);
+  });
+
+  it('refuses before the initial transport: the turn is budget-held once, its wake kept, with no error policy, retry or exhaustion', async () => {
+    const admission: Admission = {
+      verdict: () => ({ admitted: false, reason: 'zz 76,341 tokens over the 70,000 admission cap', budget: 70_000, actual: 76_341 }),
+      asked: [], pressure: true,
+    };
+    const f = await boot(admission, 3);
+    send(f, 'hello refused');
+    await until(() => of('inference:held').length === 1, 'the refused turn to be held');
+    await sleep(200); // several maintenance ticks and hold rechecks under pressure
+    assert.equal(membrane.calls.length, 0, 'nothing reached the transport');
+    assert.equal(admission.asked.length, 1, 'asked once: the held turn does not start again while held');
+    assert.ok(JSON.stringify(admission.asked[0]!.messages).includes('hello refused'), 'the refused request carried the wake');
+    const held = of('inference:held')[0]!;
+    assert.equal(held.errorType, 'over_budget');
+    assert.equal(held.budget, 70_000);
+    assert.equal(held.actual, 76_341);
+    assert.match(String(held.error), /refused by its context strategy's admission: zz 76,341 tokens/);
+    assert.equal(of('inference:held').length, 1, 'held exactly once');
+    assert.deepEqual(policyErrors, [], 'the error policy never saw the refusal');
+    assert.deepEqual(of('inference:exhausted'), [], 'no exhaustion');
+    assert.deepEqual(of('inference:hold_ended'), [], 'the hold stands');
+    assert.ok(holdOf(f), 'the hold is reported');
+    assert.ok(stored(f).includes('hello refused'), 'the inbound row is stored');
+  });
+
+  it('resumes the retained wake once pressure is relieved: one start, asked again, carrying the original inbound text, no retry', async () => {
+    let refusing = true;
+    const admission: Admission = {
+      verdict: () => refusing
+        ? { admitted: false, reason: 'zz over the admission cap', budget: 70_000, actual: 76_341 }
+        : { admitted: true },
+      asked: [], pressure: true,
+    };
+    const f = await boot(admission, 3);
+    send(f, 'hello waiting');
+    await until(() => of('inference:held').length === 1, 'the refused turn to be held');
+    assert.equal(membrane.calls.length, 0);
+
+    membrane.pushResponse(createMockResponse([text('answered after relief')]));
+    refusing = false;
+    admission.pressure = false; // the strategy made room
+    await until(() => of('inference:completed').length === 1, 'the held turn to run after relief');
+    assert.deepEqual(of('inference:hold_ended').map((e) => e.outcome), ['released']);
+    assert.equal(ordinaryCalls().length, 1, 'one request reached the transport');
+    assert.ok(JSON.stringify(ordinaryCalls()[0]!.messages).includes('hello waiting'), 'the resumed request carries the original wake text');
+    assert.equal(admission.asked.length, 2, 'the refused start and the resumed one');
+    assert.ok(stored(f).includes('answered after relief'));
+    await sleep(150);
+    assert.equal(ordinaryCalls().length, 1, 'no second start');
+    assert.deepEqual(policyErrors, [], 'no error policy, so no retry');
+    assert.deepEqual(of('inference:exhausted'), []);
+    assert.equal(of('inference:held').length, 1);
+  });
+
+  it('a strategy without the hook is unchanged, and a private round is never asked', async () => {
+    const f = await boot();
+    membrane.pushResponse(createMockResponse([text('plain reply')]));
+    send(f, 'hello plain');
+    await until(() => of('inference:completed').length === 1, 'the plain turn to complete');
+    assert.equal(ordinaryCalls().length, 1);
+    assert.deepEqual(of('inference:held'), []);
+    await f.stop();
+    framework = undefined;
+
+    // A refusing hook under pressure: the Host's private round still sends.
+    membrane = new MockMembrane();
+    traces = [];
+    const admission: Admission = { verdict: () => ({ admitted: false, reason: 'zz refuse all' }), asked: [], pressure: true };
+    const g = await boot(admission);
+    const pass = await g.openPrivateMainRound('scout');
+    assert.ok(pass.ok, pass.ok ? '' : pass.declined);
+    const drain = async (stream: YieldingStream) => { for await (const _ of stream) { /* read */ } };
+    await pass.send([{ participant: 'User', content: [text(`${TAIL} 1`)] } as NormalizedMessage], drain);
+    pass.hold?.release();
+    assert.equal(membrane.calls.filter(isPrivate).length, 1, 'the private round reached the transport');
+    assert.equal(admission.asked.length, 0, 'the private round is not asked');
+    assert.deepEqual(of('inference:held'), []);
+  });
+
+  it('never parks what the hook throws, even an error named OverBudgetError: that is the error policy\'s', async () => {
+    const admission: Admission = {
+      verdict: () => { throw Object.assign(new Error('zz hook broke'), { name: 'OverBudgetError' }); },
+      asked: [], pressure: true,
+    };
+    const f = await boot(admission, 0);
+    send(f, 'hello broken hook');
+    await until(() => of('inference:exhausted').length === 1, 'the start to fail');
+    assert.deepEqual(of('inference:held'), [], 'not held');
+    assert.equal(policyErrors.length, 1);
+    assert.ok(!(policyErrors[0] instanceof AssembledRequestRefusedError));
+    assert.notEqual(policyErrors[0]!.name, 'OverBudgetError');
+    assert.match(String((policyErrors[0]!.cause as Error).message), /zz hook broke/);
+    assert.equal(membrane.calls.length, 0, 'nothing was sent');
+  });
+
+  it('fails a start whose hook answers no verdict, unparked', async () => {
+    const admission: Admission = { verdict: () => ({ admitted: 'no' } as unknown as AssembledRequestAdmission), asked: [], pressure: true };
+    const f = await boot(admission, 0);
+    send(f, 'hello malformed');
+    await until(() => of('inference:exhausted').length === 1, 'the start to fail');
+    assert.deepEqual(of('inference:held'), []);
+    assert.ok(policyErrors[0] instanceof TypeError);
+    assert.equal(membrane.calls.length, 0);
+  });
+
+  it('leaves a refusal while the strategy reports ready to the error policy, as an over-budget compile is (the hold could not release on evidence)', async () => {
+    const admission: Admission = { verdict: () => ({ admitted: false, reason: 'zz refused while ready' }), asked: [], pressure: false };
+    const f = await boot(admission, 0);
+    send(f, 'hello ready');
+    await until(() => of('inference:exhausted').length === 1, 'the start to fail');
+    assert.deepEqual(of('inference:held'), []);
+    assert.ok(policyErrors[0] instanceof AssembledRequestRefusedError);
+    assert.equal(of('inference:exhausted')[0]!.errorType, 'over_budget');
+    assert.equal(membrane.calls.length, 0);
+  });
+});

@@ -1,6 +1,7 @@
 import { MembraneError } from '@animalabs/membrane';
 import { OverBudgetError, UncoveredDropError } from '@animalabs/context-manager';
 import { isDeadlineCut } from './inference-bounds.js';
+import { AssembledRequestRefusedError } from './assembled-admission.js';
 
 /**
  * Longest failure text the inference-failure pipeline writes to one sink: the
@@ -63,6 +64,9 @@ export function isMembraneError(error: unknown): error is MembraneError {
 
 export function compileRefusalType(err: Error): 'over_budget' | 'context_refusal' | undefined {
   if (err instanceof OverBudgetError || err.name === 'OverBudgetError') return 'over_budget';
+  // A strategy's admission refused the assembled request (assembled-admission.ts):
+  // by identity only, never by name, so no other error passes for one.
+  if (err instanceof AssembledRequestRefusedError) return 'over_budget';
   // context-manager's fatal coverage invariant (fix/coverage-invariant-fatal,
   // 2026-07-26): a compile REFUSES rather than shipping a context with
   // silently-dropped messages. Recovery is identical to over_budget — kick

@@ -36,6 +36,7 @@ import {
   DEFAULT_TOOL_RESULT_INLINE_MAX_CHARS,
 } from './tool-result-history.js';
 import { appendAll } from './append-all.js';
+import { admitAssembledRequest } from './assembled-admission.js';
 
 export interface ActivationRequestOptions {
   /** The silent heartbeat tick this request answers, if any. */
@@ -58,6 +59,10 @@ export interface ActivationRequestOptions {
   /** The framework's inferenceBounds, resolved: the stream gets their phase
    *  bounds and flat bound. None when left out. */
   inferenceBounds?: InferenceBounds | null;
+  /** `true`: ask the context strategy's `admitAssembledRequest`, if it has
+   *  one, before the stream is opened (assembled-admission.ts). The
+   *  framework's ordinary turn starts pass it; nothing else does. */
+  assembledAdmission?: boolean;
 }
 
 /** A compile's render stats, as context-manager's `getRenderStats()` types
@@ -2513,6 +2518,17 @@ export class Agent {
     // failed has been retried (see afterAnnotations).
     const { request, continuePrompt, compiled, binding } = await this.toolResultGuard.afterAnnotations(
       () => this.assembleActivationRequest(availableTools, injections, budget, compressionTools, options));
+    // The strategy's admission (assembled-admission.ts), where the start asks
+    // for it: it reads the request as it will be handed to membrane, the
+    // guard's restored results in place. The guard's submission is recorded
+    // only after it admits, so a refused request leaves the batch unsubmitted.
+    if (options.assembledAdmission === true) {
+      admitAssembledRequest(
+        (this.contextManager as unknown as { getStrategy?: () => unknown }).getStrategy?.(),
+        { ...request, messages: this.toolResultGuard.prepareRequest(request.messages) },
+        this.name,
+      );
+    }
     request.messages = this.toolResultGuard.prepareRequest(request.messages, true);
 
     const receiptAware = (this.contextManager as unknown as { getStrategy?: () => unknown })

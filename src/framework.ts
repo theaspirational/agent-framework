@@ -29104,6 +29104,10 @@ export class AgentFramework {
         // membrane's inside each attempt.
         membraneRetries: false,
         inferenceBounds: this.inferenceBounds,
+        // The context strategy's admission, if it has one, is asked here,
+        // where a refusal can be budget-held (holdForBudgetRefusal). An
+        // ephemeral run has no budget hold, so it isn't asked.
+        ...(this.ephemeralRuns.has(agent.name) ? {} : { assembledAdmission: true }),
       });
       if (trigger) delete (trigger as MarkedRequest)[BUDGET_WAIT];
       // Each later round this stream sends is noted as it goes (noteRoundSent).
