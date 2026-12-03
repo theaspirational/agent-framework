@@ -37,7 +37,7 @@ import {
 } from './tool-result-history.js';
 import { appendAll } from './append-all.js';
 import { admitAssembledRequest, AssembledRequestRefusedError } from './assembled-admission.js';
-import { answeredRequestEvidence, answeredRequestNoterOf, type AnsweredRequestEvidence } from './answered-request.js';
+import { prepareAnsweredRequest, answeredRequestNoterOf, type AnsweredRequestEvidence, type FinishAnsweredRequest } from './answered-request.js';
 
 export interface ActivationRequestOptions {
   /** The silent heartbeat tick this request answers, if any. */
@@ -1895,6 +1895,7 @@ export class Agent {
     budget?: TokenBudget,
     injections?: ContextInjection[],
     opts?: { kvUnifiedImmutablePrefixHash?: string; dryRun?: boolean } & BindingCompileOptions,
+    beforeCompile?: () => void,
   ): Promise<CompileResult> {
     // A dry run is a compile that will never be sent. The context manager
     // persists no fold resolutions for it and queues none of the compression
@@ -1922,7 +1923,11 @@ export class Agent {
     // agent before the consumed watermark moves, once it returns.
     const shownBefore = this.shownWatermark;
     if (watermark) this.shownWatermark = watermark;
-    const select = () => this.contextManager.compile(this.compileBudget(budget), injections, opts as never);
+    const select = () => {
+      const effectiveBudget = this.compileBudget(budget);
+      beforeCompile?.();
+      return this.contextManager.compile(effectiveBudget, injections, opts as never);
+    };
     const compile = opts?.dryRun ? select : () => this.compileUnpinningOnRefusal(select);
     let result: CompileResult;
     try {
@@ -2165,7 +2170,13 @@ export class Agent {
     budget?: TokenBudget,
     compressionTools: ToolDefinition[] = availableTools,
     options: ActivationRequestOptions = {},
-  ): Promise<{ request: NormalizedRequest; continuePrompt?: RequestOnlyPrompt; compiled: CompiledForRequest; binding: BindingCompileOptions }> {
+  ): Promise<{
+    request: NormalizedRequest;
+    continuePrompt?: RequestOnlyPrompt;
+    compiled: CompiledForRequest;
+    binding: BindingCompileOptions;
+    answer?: { strategy: unknown; finish: FinishAnsweredRequest };
+  }> {
     // Unstored, so they leave for the request here (text-as-stored.ts), the
     // layout hash below included.
     injections = injectionsAsStored(injections);
@@ -2195,6 +2206,11 @@ export class Agent {
         })
       : undefined;
     const binding = this.bindingCompileOptions(availableTools, prospectiveSystemInjections);
+    // CM 0.27 selects synchronously inside compile(). Sample at the
+    // actual call, including retries, not after the awaited assembly.
+    const cm = this.contextManager;
+    let compilingStrategy: unknown;
+    const trackAnswer = options.answeredReceipt === true && !options.dryRun;
     const compiledResult = await this.compileWithInjections(
       budget,
       injections,
@@ -2205,7 +2221,9 @@ export class Agent {
             ...binding,
           }
         : undefined,
+      trackAnswer ? () => { compilingStrategy = cm.getStrategy?.(); } : undefined,
     );
+    const notify = trackAnswer && compilingStrategy === cm.getStrategy?.() ? answeredRequestNoterOf(compilingStrategy) : undefined;
     let { messages } = compiledResult;
     const { systemInjections } = compiledResult;
     // It counts what the compile selected, so a preview's stand-ins
@@ -2218,7 +2236,6 @@ export class Agent {
       messages: compiledResult.messages,
       ...(compiledResult.provenance ? { provenance: compiledResult.provenance } : {}),
       ...(recordedAfter !== undefined ? { recordedAfter } : {}),
-      ...(compiledResult.rawBodies ? { rawBodies: compiledResult.rawBodies } : {}),
     };
     // Each message's place in the compile, or a preview's stand-in (null),
     // for the count of stored rows the request ends on, below.
@@ -2267,13 +2284,31 @@ export class Agent {
     // (sent-rows.ts), so the two can't drift.
     // Another agent's rounds go out as this agent is sent them (setForeignRounds).
     messages = this.foreignRoundsAsSent(messages);
-    messages = messages
-      .map((m) => ({ ...m, content: m.content.filter(carriedBlock) }))
-      .filter((m) => m.content.length > 0);
-    // The framework's own pricing stamp never goes out (thinking-token-stamp.ts).
-    messages = withoutTokenEstimates(messages);
-
-    messages = this.presentOwnTurns(messages);
+    const intact = notify ? new Map<NormalizedMessage, NormalizedMessage>() : undefined;
+    messages = messages.map((original) => {
+      const content = original.content.filter(carriedBlock);
+      const sanitized = { ...original, content };
+      if (content.length > 0 && content.length === original.content.length) intact?.set(sanitized, original);
+      return sanitized;
+    }).filter((m) => m.content.length > 0);
+    const sanitized = messages;
+    // These two passes are one-to-one and only change the pricing stamp
+    // and role alias. Pair their copies here, before any separator insertion.
+    messages = this.presentOwnTurns(withoutTokenEstimates(messages));
+    let answer: { strategy: unknown; finish: FinishAnsweredRequest } | undefined;
+    if (notify && intact) {
+      try {
+        const survivors = new Map<NormalizedMessage, NormalizedMessage>();
+        for (const [i, message] of sanitized.entries()) {
+          const original = intact.get(message);
+          if (original) survivors.set(original, messages[i]!);
+        }
+        const finish = prepareAnsweredRequest(notify, compilingStrategy, compiledResult, survivors);
+        if (finish) answer = { strategy: compilingStrategy, finish };
+      } catch (error) {
+        console.error(`[answered-request] ${this.name}: could not snapshot input evidence:`, error);
+      }
+    }
 
     // Silent heartbeat ticks and replies to a [Continue] turn store no
     // prompt row. Render each request-only turn before its response's first
@@ -2329,7 +2364,7 @@ export class Agent {
       ...(kvUnified ? { cacheMarkers: 'cm-owned' as const } : {}),
     };
     if (options.dryRun) dryCompileStats.set(request, renderStats);
-    return { request, ...(continuePrompt ? { continuePrompt } : {}), compiled, binding };
+    return { request, ...(continuePrompt ? { continuePrompt } : {}), compiled, binding, answer };
   }
 
   /**
@@ -2531,7 +2566,7 @@ export class Agent {
     // Compiled only once each withheld stub's annotation has finished,
     // including one that began during the compile, and after a stub edit that
     // failed has been retried (see afterAnnotations).
-    const { request, continuePrompt, compiled, binding } = await this.toolResultGuard.afterAnnotations(
+    const { request, continuePrompt, compiled, binding, answer } = await this.toolResultGuard.afterAnnotations(
       () => this.assembleActivationRequest(availableTools, injections, budget, compressionTools, options));
     // The strategy's admission (assembled-admission.ts), where the start asks
     // for it: it reads the request as it will be handed to membrane, the
@@ -2562,20 +2597,6 @@ export class Agent {
       }
     }
     request.messages = this.toolResultGuard.prepareRequest(request.messages, true);
-    // An ordinary start whose strategy opts in keeps what its compile carried,
-    // for a receipt if its stream completes (answered-request.ts). Read here,
-    // after the guard has recorded what it put back, and before anything is
-    // sent; without the hook nothing is read.
-    let answerEvidence: AnsweredRequestEvidence | undefined;
-    if (options.answeredReceipt === true) {
-      const strategy = (this.contextManager as unknown as { getStrategy?: () => unknown }).getStrategy?.();
-      const noter = answeredRequestNoterOf(strategy);
-      if (noter) {
-        answerEvidence = answeredRequestEvidence(noter, strategy, compiled.provenance, compiled.rawBodies,
-          this.toolResultGuard.restoredToolUseIds());
-      }
-    }
-
     const receiptAware = (this.contextManager as unknown as { getStrategy?: () => unknown })
       .getStrategy?.() as {
       beginKvUnifiedSubmission?: (args: { submissionId: string; requestHash: string; layoutHash: string }) => void;
@@ -2597,6 +2618,17 @@ export class Agent {
         });
         kvQueue.push({ submissionId, wireReceipt: receipt });
       };
+    }
+
+    // Check the actual normalized offer after admission and recorded guard
+    // preparation. Do not retain the compile's raw bodies for the stream.
+    let answerEvidence: AnsweredRequestEvidence | undefined;
+    if (answer && answer.strategy === this.contextManager.getStrategy?.()) {
+      try {
+        answerEvidence = answer.finish(request.messages, this.toolResultGuard.restoredToolUseIds());
+      } catch (error) {
+        console.error(`[answered-request] ${this.name}: could not verify input evidence:`, error);
+      }
     }
 
     const stream = this.openRound(request, options);

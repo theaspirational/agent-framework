@@ -178,7 +178,7 @@ import type { WorkspaceModule } from './modules/workspace/index.js';
 import { Refusal, errnoCode, errnoWayOn, systemWords } from './modules/workspace/answers.js';
 import { TOOL_RESULT_GUARD_AUDIT_STATE, type ToolResultGuard, type WithheldSpill } from './tool-result-guard.js';
 import { AssembledRequestRefusedError } from './assembled-admission.js';
-import { answeredRequestReceipt, storedBodyDigest, type AnsweredRequestEvidence } from './answered-request.js';
+import { answeredRequestReceipt, type AnsweredRequestEvidence } from './answered-request.js';
 import {
   goesNative,
   nonErrorResultText,
@@ -5219,8 +5219,7 @@ export class AgentFramework {
   /** Per live stream that can be noted, its rows so far after the compiled messages (noteRoundSent). */
   private readonly streamRequestNotes = new WeakMap<YieldingStream, StreamRequestNotes>();
   private readonly streamCarried = new WeakMap<YieldingStream, Set<MessageId>>();
-  /** Per ordinary stream whose strategy has `noteAnsweredRequest`, what its compile carried and the replies it has
-   *  stored so far, until it completes (answered-request.ts). */
+  /** Per ordinary stream whose strategy has `noteAnsweredRequest`, its opening input evidence until completion. */
   private readonly streamAnswerEvidence = new WeakMap<YieldingStream, AnsweredRequestEvidence>();
   /** Per pending round's blocks (pendingAssistantBlocks' value), what membrane held as that round's reply
    *  (`roundContent`, its results left out); null where the round has no `roundContent` (XML or fallback). Keyed by
@@ -20001,7 +20000,6 @@ export class AgentFramework {
           let replyId: MessageId | undefined;
           if (pendingBlocks) {
             replyId = agent.addAssistantResponse(pendingBlocks, turnRowMetadata);
-            if (currentState.stream) this.noteAnsweredOutput(agent, currentState.stream, replyId);
             this.pendingAssistantBlocks.delete(agent.name);
           }
           const replySent = pendingBlocks ? this.pendingRoundSent.get(pendingBlocks) : undefined;
@@ -30629,7 +30627,6 @@ export class AgentFramework {
               }
               const turnRowMetadata = this.silentTurnRowMetadata(agent.name);
               const pendingId = pending ? agent.addAssistantResponse(pending, turnRowMetadata) : undefined;
-              this.noteAnsweredOutput(agent, stream, pendingId);
               if (ready && inline && built) {
                 agent.toolResultGuard.storeResults(built.blocks, ready.toolResults.map((tc) =>
                   this.toMembraneToolResult(tc.id, tc.result, inline.cap, built.spilled.get(tc.id), tc.name)), ready.toolResults,
@@ -30754,7 +30751,6 @@ export class AgentFramework {
             } else if (lastToolIdx >= 0) {
               if (terminalContent.length > 0) {
                 const terminalId = agent.addAssistantResponse(terminalContent, this.silentTurnRowMetadata(agent.name));
-                this.noteAnsweredOutput(agent, stream, terminalId);
                 if (response.stopReason === 'refusal') refusedReplyId = terminalId;
                 this.noteStreamEnd(agent, stream, { kind: 'reply', id: terminalId, sent: terminalSent }, false);
               } else {
@@ -30765,7 +30761,6 @@ export class AgentFramework {
               this.noteStreamEnd(agent, stream, undefined, false);
             } else {
               const terminalId = agent.addAssistantResponse(terminalContent, this.silentTurnRowMetadata(agent.name));
-              this.noteAnsweredOutput(agent, stream, terminalId);
               if (response.stopReason === 'refusal') refusedReplyId = terminalId;
               this.noteStreamEnd(agent, stream, { kind: 'reply', id: terminalId, sent: terminalSent }, false);
             }
@@ -30871,10 +30866,10 @@ export class AgentFramework {
             }, streamRouting);
 
             completeTurn(du, durationMs, response);
-            // The request this stream's compile built was answered: its
-            // strategy's receipt, if it asked for one (answered-request.ts).
-            // Taken either way, so a refused stream's evidence goes with it.
-            this.giveAnsweredReceipt(agent, stream, response.stopReason);
+            // Completion bookkeeping also runs for containment endings.
+            // Those are not positive answer evidence.
+            this.giveAnsweredReceipt(agent, stream, myStreamId,
+              waitedAtComplete || guardedWrapperTool || cut ? undefined : response.stopReason);
 
             // Surface refusals instead of going silently mute: stderr line
             // (headless inference failures are otherwise under-logged) + an
@@ -36385,38 +36380,21 @@ export class AgentFramework {
    * tool-result guard held at its boundary and has since settled to the originals is named. A reply with no
    * `roundContent` to vouch for ends noting instead, as a round's does.
    */
-  /**
-   * A row the framework just stored from one of `stream`'s model responses, for its answered-request receipt
-   * (answered-request.ts): its id and the digest of the row as stored. Nothing without the stream's evidence or
-   * a row (a thinking-only reply isn't stored); a row that can't be read now isn't named.
-   */
-  private noteAnsweredOutput(agent: Agent, stream: YieldingStream, id: MessageId | undefined): void {
-    const evidence = this.streamAnswerEvidence.get(stream);
-    if (!evidence || id === undefined) return;
-    try {
-      const row = agent.getContextManager().getMessage(id);
-      if (row) evidence.output.push(Object.freeze({ messageId: id, digest: storedBodyDigest([row]) }));
-    } catch (error) {
-      console.error(`[answered-request] ${agent.name}: could not read its stored reply ${id}, so its receipt won't name it:`, error);
-    }
-  }
-
-  /**
-   * `stream` completed with `stopReason`: its evidence is taken, and, unless the response was a refusal or the
-   * agent's strategy is no longer the one the start read, the strategy is told (answered-request.ts). What the hook
-   * throws is logged and changes nothing of the turn.
-   */
-  private giveAnsweredReceipt(agent: Agent, stream: YieldingStream, stopReason: string): void {
+  /** Consume the evidence once, delivering only for a natural completion. */
+  private giveAnsweredReceipt(agent: Agent, stream: YieldingStream, streamId: number, stopReason?: string): void {
     const evidence = this.streamAnswerEvidence.get(stream);
     if (!evidence) return;
     this.streamAnswerEvidence.delete(stream);
-    if (stopReason === 'refusal') return;
+    if (stopReason !== 'end_turn' && stopReason !== 'stop_sequence') return;
+    if (this.agents.get(agent.name) !== agent || agent.streamId !== streamId) return;
+    const failed = (error: unknown) => {
+      console.error(`[answered-request] ${agent.name}: its context strategy's noteAnsweredRequest failed; the turn is unchanged:`, error);
+    };
     try {
-      const current = (agent.getContextManager() as unknown as { getStrategy?: () => unknown }).getStrategy?.();
-      if (current !== evidence.strategy) return;
-      evidence.noter.noteAnsweredRequest!.call(evidence.noter, answeredRequestReceipt(agent.name, evidence, stopReason));
+      if (agent.getContextManager().getStrategy?.() !== evidence.strategy) return;
+      void Promise.resolve(evidence.notify(answeredRequestReceipt(agent.name, evidence, stopReason))).catch(failed);
     } catch (error) {
-      console.error(`[answered-request] ${agent.name}: its context strategy's noteAnsweredRequest threw; the turn is unchanged:`, error);
+      failed(error);
     }
   }
 

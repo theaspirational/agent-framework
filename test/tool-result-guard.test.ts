@@ -8,7 +8,7 @@ import type { ContentBlock, Membrane, NormalizedRequest, NormalizedResponse, Yie
 import { MembraneError, Membrane as RealMembrane, NativeFormatter, type ProviderAdapter, type ProviderRequest,
   type ProviderResponse, type StreamCallbacks } from '@animalabs/membrane';
 import { AgentFramework, type AgentConfig, type AgentSettingsExtension, type Module, type ModuleContext,
-  type ToolCall, type ToolResult, type ProcessEvent, type ProcessState } from '../src/index.js';
+  type ToolCall, type ToolResult, type ProcessEvent, type ProcessState, type AnsweredRequestReceipt } from '../src/index.js';
 import { destinationKey } from '../src/mcpl/channel-registry.js';
 import { TOOL_RESULT_GUARD_AUDIT_STATE, TOOL_RESULT_GUARD_NOTICE, keptWhenWithheld, withheldResultNotice } from '../src/tool-result-guard.js';
 import { MockYieldingStream, createMockResponse } from './helpers/mock-membrane.js';
@@ -4387,7 +4387,10 @@ test('a guarded restart whose admission refusal ends the turn abandons its batch
 });
 
 test('a guarded restart held by its admission keeps its batch unsubmitted, and on release sends it once and accepts it', async () => {
-  const strategy: Admitting = new PassthroughStrategy();
+  const receipts: AnsweredRequestReceipt[] = [];
+  const strategy: Admitting = Object.assign(new PassthroughStrategy(), {
+    noteAnsweredRequest: (receipt: AnsweredRequestReceipt) => { receipts.push(receipt); },
+  });
   let pressure = false;
   let gate = true;
   const asked: NormalizedRequest[] = [];
@@ -4416,6 +4419,9 @@ test('a guarded restart held by its admission keeps its batch unsubmitted, and o
     assert.equal(h.membrane.requests.length, 1);
     assert.equal(guard.hasPending, true, 'the hold keeps the batch');
     assert.equal(guard.hasSubmittedPending, false, 'unsubmitted while held');
+    assert.equal(receipts.length, 0);
+    const result = agent.getContextManager().getAllMessages().find((m) => m.content.some((b) => b.type === 'tool_result'));
+    assert.ok(result, 'the withheld result has a stored row');
     gate = false;
     pressure = false;
     await until('inference:completed');
@@ -4425,6 +4431,9 @@ test('a guarded restart held by its admission keeps its batch unsubmitted, and o
     assert.deepEqual(asked.at(-1)!.messages, h.membrane.requests[1]!.messages, 'the release sent what was admitted');
     assert.ok(carriesPayload(h.membrane.requests[1]));
     assert.ok(!events.includes('inference:exhausted'));
+    assert.equal(receipts.length, 1);
+    assert.ok(receipts[0]!.withheld.some((b) => b.messageId === result.id && b.reason === 'restored'));
+    assert.ok(!receipts[0]!.carried.some((b) => b.messageId === result.id));
   } finally {
     await h.framework.stop();
   }

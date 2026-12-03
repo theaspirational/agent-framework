@@ -1,5 +1,5 @@
 import type { ContentBlock, NormalizedMessage, ThinkingBindingEntry } from '@animalabs/membrane';
-import type { CompileProvenance, MessageId, StoredMessage } from '@animalabs/context-manager';
+import type { CompileProvenance, MessageId } from '@animalabs/context-manager';
 
 /**
  * Where a block the provider dropped (membrane's `RoundReport.thinking.dropped`) came from.
@@ -27,8 +27,6 @@ export interface CompiledForRequest {
   messages: readonly NormalizedMessage[];
   provenance?: CompileProvenance;
   recordedAfter?: number;
-  /** The compile's read of each raw body (`CompileResult.rawBodies`), for an answered-request receipt. */
-  rawBodies?: ReadonlyMap<MessageId, readonly StoredMessage[]>;
 }
 
 /** What a stream's driver reads a call's dropped blocks against (`StartStreamResult`'s fields, together). */

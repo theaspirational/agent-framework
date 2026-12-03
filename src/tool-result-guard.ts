@@ -483,10 +483,14 @@ export class ToolResultGuard {
     const submitted = present.size === byId.size;
     if (recordSubmission) pending.submitted = submitted;
     if (!submitted) return messages;
-    return messages.map((message) => ({ ...message, content: message.content.map((block) => {
-      const result = block.type === 'tool_result' ? byId.get(block.toolUseId) : undefined;
-      return result ? { type: 'tool_result', toolUseId: result.toolUseId, content: result.content, isError: result.isError } : block;
-    }) }));
+    return messages.map((message) => {
+      // Preserve the carrier identity of a message we did not restore.
+      if (!message.content.some((block) => block.type === 'tool_result' && byId.has(block.toolUseId))) return message;
+      return { ...message, content: message.content.map((block) => {
+        const result = block.type === 'tool_result' ? byId.get(block.toolUseId) : undefined;
+        return result ? { type: 'tool_result', toolUseId: result.toolUseId, content: result.content, isError: result.isError } : block;
+      }) };
+    });
   }
 
   /** The tool-use ids whose results the last prepareRequest that recorded
