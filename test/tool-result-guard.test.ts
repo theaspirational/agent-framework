@@ -4460,3 +4460,44 @@ test('a guarded restart its admission refuses once, retried by the policy, keeps
     await h.framework.stop();
   }
 });
+
+test('without an admission hook, a guarded restart whose stream setup fails and exhausts keeps its batch, so the rearmed turn submits and accepts it', async () => {
+  const h = await harness([[calls('one')], [answer()]], { toolResultGuard: true, maxStreamTokens: 1 }, undefined, {
+    exhaustedTurnRearmMs: [50],
+    errorPolicy: { maxRetries: 0, onInferenceError: () => ({ retry: false }) },
+  });
+  let sends = 0;
+  const carried: boolean[] = [];
+  const open = h.membrane.streamYielding.bind(h.membrane);
+  h.membrane.streamYielding = (request: NormalizedRequest, options?: YieldingStreamOptions) => {
+    carried.push(carriesPayload(request));
+    // The guarded restart's setup fails with a retryable server error, which
+    // the policy declines to retry: the start exhausts and is rearmed.
+    if (++sends === 2) {
+      throw new MembraneError({ type: 'server', httpStatus: 502, retryable: true, message: 'transient setup', rawError: undefined });
+    }
+    return open(request, options);
+  };
+  const events: string[] = [];
+  h.framework.onTrace((e) => events.push(e.type));
+  const quiet = console.error;
+  console.error = () => {};
+  try {
+    h.framework.start();
+    h.framework.pushEvent({ type: 'external-message', source: 'test', content: 'read', metadata: {} });
+    const deadline = Date.now() + 5_000;
+    while (!events.includes('inference:completed')) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for the rearmed turn');
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(events.includes('inference:exhausted'), 'the failed restart exhausted');
+    assert.equal(sends, 3, 'the call round, the failed restart, the rearm: no other wake');
+    assert.deepEqual(carried, [false, true, true], 'the rearm carries the original, as the failed restart did');
+    assert.equal(h.framework.getAgent('assistant')!.toolResultGuard.hasPending, false);
+    assert.equal(toolResults(h.framework)[0]?.content, 'payload-one', 'its clean reply accepted the original');
+    assert.deepEqual(h.module.calls, ['one'], 'the tool ran once');
+  } finally {
+    console.error = quiet;
+    await h.framework.stop();
+  }
+});

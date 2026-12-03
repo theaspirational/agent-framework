@@ -22,12 +22,16 @@
   - A refusal that ends the turn (a terminal error-policy outcome) at a
     guarded restart abandons the tool-result batch and recovery that restart
     owned, so no unrelated later turn submits or accepts it. A hold or a
-    policy retry keeps the batch for the start that resumes it.
+    policy retry keeps the batch for the start that resumes it. Only the
+    typed refusal does this: any other failure that ends a guarded restart
+    keeps its batch as before, so a rearmed turn still submits the original.
   - A hook that throws (its lookup, its call, or a getter on its answer), or
     answers something other than a verdict, fails the start as an ordinary
     error. What it throws is wrapped, so it is never parked, whatever its
     name. A thenable (an async hook) is not a verdict: it fails the start as
-    a TypeError, and its rejection is observed, never left unhandled.
+    a TypeError. Its `then` is called once, with a callable sink for each
+    outcome, so a non-promise awaitable (an async `then`) settles too, and
+    its rejection is observed, never left unhandled.
   - Not asked: a Host's private rounds, auxiliary and compression calls,
     previews, ephemeral runs, and later rounds of a tool loop (membrane sends
     those from the opened stream without a new assembly).

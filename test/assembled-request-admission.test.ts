@@ -324,6 +324,67 @@ describe('assembled ordinary request admission (strategy admitAssembledRequest)'
     assert.equal(membrane.calls.length, 0);
   });
 
+  // A thenable that isn't a native promise: `await` accepts it, and an async
+  // `then` rejects its own promise if it is handed no callable sink.
+  async function failsAsNoVerdict(answer: unknown, body: string, expected: RegExp, type: ErrorConstructor = TypeError) {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const admission: Admission = { verdict: () => answer as AssembledRequestAdmission, asked: [], pressure: true };
+      const f = await boot(admission, 0);
+      send(f, body);
+      await until(() => of('inference:exhausted').length === 1, 'the start to fail');
+      await sleep(50); // past the microtasks an unhandled rejection would be reported in
+      assert.deepEqual(of('inference:held'), [], 'not held');
+      assert.equal(holdOf(f), null);
+      assert.equal(policyErrors.length, 1);
+      assert.equal(policyErrors[0]!.constructor, type);
+      assert.ok(!(policyErrors[0] instanceof AssembledRequestRefusedError));
+      assert.match(policyErrors[0]!.message, expected);
+      assert.equal(membrane.calls.length, 0, 'nothing was sent');
+      assert.deepEqual(unhandled, [], 'no unhandled rejection');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }
+
+  it('fails a start whose hook answers a non-promise awaitable (an async then calling resolve) as no verdict, its then called once with callable sinks', async () => {
+    let calls = 0;
+    const sinks: string[] = [];
+    const answer = {
+      async then(resolve: (v: unknown) => void, reject: (e: unknown) => void) {
+        calls++;
+        sinks.push(typeof resolve, typeof reject);
+        resolve({ admitted: true });
+      },
+    };
+    assert.deepEqual(await { async then(resolve: (v: unknown) => void) { resolve({ admitted: true }); } }, { admitted: true },
+      'control: await accepts such an awaitable');
+    await failsAsNoVerdict(answer, 'hello awaitable', /thenable/);
+    assert.equal(calls, 1, 'its then was called once');
+    assert.deepEqual(sinks, ['function', 'function']);
+  });
+
+  it('fails a start whose hook answers an awaitable that rejects, or whose async then throws, as no verdict, observing both', async () => {
+    let calls = 0;
+    const answer = {
+      async then(_resolve: unknown, reject: (e: unknown) => void) {
+        calls++;
+        reject(Object.assign(new Error('zz awaitable rejection'), { name: 'OverBudgetError' }));
+        throw Object.assign(new Error('zz async then threw'), { name: 'OverBudgetError' });
+      },
+    };
+    await failsAsNoVerdict(answer, 'hello rejecting awaitable', /thenable/);
+    assert.equal(calls, 1);
+  });
+
+  it('fails a start whose hook answers an object with a throwing then getter as the hook\'s throw, unparked', async () => {
+    const answer = { get then() { throw Object.assign(new Error('zz then getter broke'), { name: 'OverBudgetError' }); } };
+    await failsAsNoVerdict(answer, 'hello then getter', /admitAssembledRequest threw/, Error);
+    assert.match(String((policyErrors[0]!.cause as Error).message), /zz then getter broke/);
+  });
+
   it('parks a refusal read through getters, with its figures', async () => {
     const admission: Admission = {
       verdict: () => ({

@@ -93,15 +93,25 @@ type ReadVerdict =
   | { kind: 'thenable' }
   | { kind: 'malformed' };
 
+/** A sink for a thenable's outcome: called, it does nothing with the value. */
+const ignore = (): void => {};
+
 /** Read the hook's answer: each field once, into plain values. A thenable's
- *  rejection is observed here, so an accidental async hook neither parks nor
- *  leaves an unhandled rejection; it is not a verdict. May run the strategy's
- *  getters, so it is called inside the hook's exception boundary. */
+ *  outcome is observed here, so an accidental async hook neither parks nor
+ *  leaves an unhandled rejection; it is not a verdict. Its `then` is called
+ *  once, with a callable sink for each outcome (an awaitable need not accept
+ *  a missing one), which ignore what they are given; when that call answers a
+ *  native promise (an async `then`), its rejection is observed too. May run
+ *  the strategy's getters, so it is called inside the hook's exception
+ *  boundary. */
 function readVerdict(answer: unknown): ReadVerdict {
   if (answer === null || (typeof answer !== 'object' && typeof answer !== 'function')) return { kind: 'malformed' };
   const then = (answer as { then?: unknown }).then;
   if (typeof then === 'function') {
-    (then as (onFulfilled: undefined, onRejected: () => void) => unknown).call(answer, undefined, () => {});
+    const settled = (then as (onFulfilled: () => void, onRejected: () => void) => unknown).call(answer, ignore, ignore);
+    // Native promises only: a native `then` of the intrinsic, never the
+    // answer's own code again, so nothing of the strategy runs twice.
+    if (settled instanceof Promise) Promise.prototype.then.call(settled, ignore, ignore);
     return { kind: 'thenable' };
   }
   if (typeof answer !== 'object') return { kind: 'malformed' };

@@ -177,6 +177,7 @@ import { ProviderWaits, EVERY_MODEL, isReleaseModel, withoutControls, type Provi
 import type { WorkspaceModule } from './modules/workspace/index.js';
 import { Refusal, errnoCode, errnoWayOn, systemWords } from './modules/workspace/answers.js';
 import { TOOL_RESULT_GUARD_AUDIT_STATE, type ToolResultGuard, type WithheldSpill } from './tool-result-guard.js';
+import { AssembledRequestRefusedError } from './assembled-admission.js';
 import {
   goesNative,
   nonErrorResultText,
@@ -29362,17 +29363,23 @@ export class AgentFramework {
           this.activeTurnTokens.delete(agent.name);
           this.activeTurnTriggers.delete(agent.name);
           // The tool-result batch (and its recovery) a guarded restart's
-          // predecessor handed this start: the start ends with no successor,
-          // as an exhausted stream does in driveStream's finally, so it must
-          // not stay pending for an unrelated later turn to submit and
-          // accept. Only while this frame still owns the turn; a hold or a
-          // retry above returned or recursed before here and keeps it.
-          agent.toolResultGuard.recovering = false;
-          if (agent.toolResultGuard.hasPending) {
-            try {
-              agent.toolResultGuard.abandon('aborted');
-            } catch (guardError) {
-              console.error(`[tool-result-guard] agent=${agent.name} failed to record aborted batch:`, guardError);
+          // predecessor handed this start, when its context strategy's
+          // admission refused it and the refusal ended the turn: the start
+          // ends with no successor, as an exhausted stream does in
+          // driveStream's finally, so it must not stay pending for an
+          // unrelated later turn to submit and accept. Only that typed
+          // refusal: any other failure keeps the batch as before (a rearm of
+          // the same turn submits it), and only while this frame still owns
+          // the turn; a hold or a retry above returned or recursed before here
+          // and keeps it.
+          if (err instanceof AssembledRequestRefusedError) {
+            agent.toolResultGuard.recovering = false;
+            if (agent.toolResultGuard.hasPending) {
+              try {
+                agent.toolResultGuard.abandon('aborted');
+              } catch (guardError) {
+                console.error(`[tool-result-guard] agent=${agent.name} failed to record aborted batch:`, guardError);
+              }
             }
           }
         }
