@@ -489,6 +489,15 @@ export class ToolResultGuard {
     }) }));
   }
 
+  /** The tool-use ids whose results the last prepareRequest that recorded
+   *  its submission put back in the request in place of what is stored:
+   *  empty unless the pending batch is durable and was submitted. */
+  restoredToolUseIds(): ReadonlySet<string> {
+    const pending = this.pending;
+    if (!pending?.durable || !pending.submitted) return new Set();
+    return new Set(pending.wireResults.map((result) => result.toolUseId));
+  }
+
   /** The turn ended (endTurn/skip_reply) before the batch was submitted:
    * nothing was refused, so admit it exactly as an unguarded agent would.
    * Leaving it pending would turn it into a permanent withheld notice on

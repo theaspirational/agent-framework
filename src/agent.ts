@@ -37,6 +37,7 @@ import {
 } from './tool-result-history.js';
 import { appendAll } from './append-all.js';
 import { admitAssembledRequest, AssembledRequestRefusedError } from './assembled-admission.js';
+import { answeredRequestEvidence, answeredRequestNoterOf, type AnsweredRequestEvidence } from './answered-request.js';
 
 export interface ActivationRequestOptions {
   /** The silent heartbeat tick this request answers, if any. */
@@ -63,6 +64,10 @@ export interface ActivationRequestOptions {
    *  one, before the stream is opened (assembled-admission.ts). The
    *  framework's ordinary turn starts pass it; nothing else does. */
   assembledAdmission?: boolean;
+  /** `true`: keep what the compile carried for the context strategy's
+   *  `noteAnsweredRequest`, if it has one (answered-request.ts). The
+   *  framework's ordinary turn starts pass it; nothing else does. */
+  answeredReceipt?: boolean;
 }
 
 /** A compile's render stats, as context-manager's `getRenderStats()` types
@@ -126,6 +131,9 @@ export interface StartStreamResult {
   /** The stored bodies the request's compile carried, by each body's first message id (its provenance's raw bodies).
    *  Absent when the compile reports no provenance. */
   carriedBodies?: ReadonlySet<MessageId>;
+  /** What the compile carried, for the strategy's answered-request receipt (answered-request.ts): present only for
+   *  a start that asked for it (`answeredReceipt`) whose strategy has `noteAnsweredRequest`. */
+  answerEvidence?: AnsweredRequestEvidence;
 }
 import type {
   ContextManager,
@@ -2210,6 +2218,7 @@ export class Agent {
       messages: compiledResult.messages,
       ...(compiledResult.provenance ? { provenance: compiledResult.provenance } : {}),
       ...(recordedAfter !== undefined ? { recordedAfter } : {}),
+      ...(compiledResult.rawBodies ? { rawBodies: compiledResult.rawBodies } : {}),
     };
     // Each message's place in the compile, or a preview's stand-in (null),
     // for the count of stored rows the request ends on, below.
@@ -2553,6 +2562,19 @@ export class Agent {
       }
     }
     request.messages = this.toolResultGuard.prepareRequest(request.messages, true);
+    // An ordinary start whose strategy opts in keeps what its compile carried,
+    // for a receipt if its stream completes (answered-request.ts). Read here,
+    // after the guard has recorded what it put back, and before anything is
+    // sent; without the hook nothing is read.
+    let answerEvidence: AnsweredRequestEvidence | undefined;
+    if (options.answeredReceipt === true) {
+      const strategy = (this.contextManager as unknown as { getStrategy?: () => unknown }).getStrategy?.();
+      const noter = answeredRequestNoterOf(strategy);
+      if (noter) {
+        answerEvidence = answeredRequestEvidence(noter, strategy, compiled.provenance, compiled.rawBodies,
+          this.toolResultGuard.restoredToolUseIds());
+      }
+    }
 
     const receiptAware = (this.contextManager as unknown as { getStrategy?: () => unknown })
       .getStrategy?.() as {
@@ -2592,6 +2614,7 @@ export class Agent {
         : {}),
       ...(compiled.recordedAfter !== undefined ? { thinkingRecordedAfter: compiled.recordedAfter } : {}),
       ...(compiled.provenance ? { thinkingBranch: branchKey(compiled.provenance.branch) } : {}),
+      ...(answerEvidence ? { answerEvidence } : {}),
       ...(kvEnabled
         ? {
             takeKvSubmission: () => kvQueue.shift(),

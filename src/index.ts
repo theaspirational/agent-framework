@@ -5,6 +5,15 @@ export * from './types/index.js';
 export { AgentFramework, AgentStoppedError, BudgetPreflightError, DefaultErrorPolicy, PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS, ProviderWaitNotSleptError, QuiesceBlockedError, ResumeBlockedError } from './framework.js';
 export { isReasoningLoss } from './reasoning-loss.js';
 export { AssembledRequestRefusedError, type AssembledRequestAdmission, type AssembledRequestAdmissionContext, type AssembledRequestAdmitter } from './assembled-admission.js';
+export {
+  storedBodyDigest,
+  type AnsweredCarriedBody,
+  type AnsweredOutputRow,
+  type AnsweredRequestNoter,
+  type AnsweredRequestReceipt,
+  type WithheldCarriedBody,
+  type WithheldReason,
+} from './answered-request.js';
 export type { RuntimeSettingsPreview, HostModeStatus, DeriveAgentOptions, HostCommandHandler, HostCommandParams, HostCommandResult, PrivateMainRoundOptions, PrivatePassHoldHandle } from './framework.js';
 export { Agent } from './agent.js';
 export { FLAT_MINIMUM_MS, type InferenceBoundsOptions } from './inference-bounds.js';
