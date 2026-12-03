@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import vm from 'node:vm';
 import { PassthroughStrategy } from '@animalabs/context-manager';
 import type { ContentBlock, NormalizedMessage, NormalizedRequest, YieldingStream } from '@animalabs/membrane';
 import { AgentFramework, AssembledRequestRefusedError } from '../src/index.js';
@@ -377,6 +378,22 @@ describe('assembled ordinary request admission (strategy admitAssembledRequest)'
     };
     await failsAsNoVerdict(answer, 'hello rejecting awaitable', /thenable/);
     assert.equal(calls, 1);
+  });
+
+  it('fails a start whose hook answers another realm\'s awaitable whose async then rejects and throws as no verdict, observing that realm\'s promise', async () => {
+    const seen: string[] = [];
+    const answer = vm.runInNewContext(`({
+      async then(resolve, reject) {
+        seen.push(typeof resolve, typeof reject);
+        reject('zz foreign rejection');
+        throw new Error('zz foreign async then threw');
+      },
+    })`, { seen });
+    assert.ok(!(answer.then.call(answer, () => {}, () => {}).catch(() => {}) instanceof Promise),
+      'control: its async then answers a promise this realm\'s instanceof misses');
+    seen.length = 0;
+    await failsAsNoVerdict(answer, 'hello foreign awaitable', /thenable/);
+    assert.deepEqual(seen, ['function', 'function'], 'its then was called once, with callable sinks');
   });
 
   it('fails a start whose hook answers an object with a throwing then getter as the hook\'s throw, unparked', async () => {

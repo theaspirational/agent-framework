@@ -31,7 +31,8 @@
     name. A thenable (an async hook) is not a verdict: it fails the start as
     a TypeError. Its `then` is called once, with a callable sink for each
     outcome, so a non-promise awaitable (an async `then`) settles too, and
-    its rejection is observed, never left unhandled.
+    its rejection is observed, never left unhandled, including a promise from
+    another realm (an awaitable made in a `vm` context).
   - Not asked: a Host's private rounds, auxiliary and compression calls,
     previews, ephemeral runs, and later rounds of a tool loop (membrane sends
     those from the opened stream without a new assembly).

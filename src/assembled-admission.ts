@@ -41,6 +41,7 @@
  * which membrane sends from the opened stream without a new assembly.
  */
 import type { NormalizedRequest } from '@animalabs/membrane';
+import { types } from 'node:util';
 
 /** A strategy's answer to `admitAssembledRequest`. `budget` and `actual`,
  *  when finite numbers, are carried into the hold's figures. */
@@ -109,9 +110,11 @@ function readVerdict(answer: unknown): ReadVerdict {
   const then = (answer as { then?: unknown }).then;
   if (typeof then === 'function') {
     const settled = (then as (onFulfilled: () => void, onRejected: () => void) => unknown).call(answer, ignore, ignore);
-    // Native promises only: a native `then` of the intrinsic, never the
-    // answer's own code again, so nothing of the strategy runs twice.
-    if (settled instanceof Promise) Promise.prototype.then.call(settled, ignore, ignore);
+    // Native promises only, from any realm (an async `then` made in a vm
+    // context answers that realm's promise, which `instanceof` misses): the
+    // intrinsic `then`, never the answer's own code again, so nothing of the
+    // strategy runs twice.
+    if (types.isPromise(settled)) Promise.prototype.then.call(settled, ignore, ignore);
     return { kind: 'thenable' };
   }
   if (typeof answer !== 'object') return { kind: 'malformed' };
