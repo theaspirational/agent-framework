@@ -3289,6 +3289,36 @@ interface BudgetHold {
   checkQueued?: boolean;
   drainKicked?: boolean;
 }
+
+/**
+ * Positive scheduler evidence at a budget hold, not a protected read set.
+ * A row missing here is NOT evidence that it can be omitted from a request.
+ * In particular, merges, retries and deferred renders can lack row marks,
+ * and accepted ingress need not have a queued wake. IDs are not revisions
+ * or whole-body member lists.
+ */
+export interface BudgetHoldWitness {
+  readonly branch: { readonly id: string; readonly created: number };
+  /** Current Chronicle head, not a row revision, ingress fence, or read watermark. */
+  readonly head: number;
+  /** Exclusive presentation index length; null in legacy mode. */
+  readonly windowLength: number | null;
+  readonly contextSettingsChanges: number;
+  /** The hold's recorded standing rows, not necessarily every original cause. */
+  readonly standingRows: readonly string[];
+  /** Own rows recorded for a continued turn. */
+  readonly continuedOwnRows: readonly string[];
+  /** Known row marks per visible queued wake. An empty inner list means no mark, not no input. */
+  readonly queuedWakeRows: readonly (readonly string[])[];
+  /** Some writes may be unaddressable by row id while surgery or recovery holds them. */
+  readonly unstoredWritesMayExist: boolean;
+  /**
+   * Checks only resident, manager and hold object identity. Even if true,
+   * discard stale observations after any change to ingress, branch, strategy,
+   * rows or window. This is not a commit or release guard.
+   */
+  readonly isSameHold: () => boolean;
+}
 /** Longest delay one setTimeout can represent (2^31-1 ms, about 24.8 days);
  *  a longer timer fires almost at once, so longer waits re-arm in steps. */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -4964,6 +4994,45 @@ export class AgentFramework {
   /** The trigger of `agentName`'s turn in progress, if a turn is running. */
   getActiveTurnTrigger(agentName: string): InferenceRequest | undefined {
     return this.activeTurnTriggers.get(agentName);
+  }
+
+  /**
+   * Host-only, on-demand observation. No reads of message bodies, queue
+   * operations or strategy calls. Undefined if the hold or cursor isn't
+   * available. Not exposed in health, traces or the remote API.
+   */
+  getBudgetHoldWitness(agentName: string): BudgetHoldWitness | undefined {
+    const agent = this.agents.get(agentName);
+    const hold = this.budgetHolds.get(agentName);
+    if (!agent || !hold) return undefined;
+    const cm = agent.getContextManager();
+    try {
+      const { id, created } = cm.currentBranchRef();
+      const head = cm.getStore().currentSequence();
+      const windowLength = cm.windowMode() === 'presented' ? cm.indexLength() : null;
+      const queued = [
+        ...hold.wakes,
+        ...this.pendingRequests.filter((r) => r.agentName === agentName),
+        ...[...this.passRequests].flatMap((pass) => pass.get(agentName) ?? []),
+        ...(this.providerAccelerationCooldowns.get(agentName)?.heldRequests ?? []),
+        ...[...this.parkedContinuations].filter((r) => r.agentName === agentName),
+      ];
+      return {
+        branch: { id, created },
+        head,
+        windowLength,
+        contextSettingsChanges: agent.contextSettingsChanges(),
+        standingRows: [...hold.standsOn],
+        continuedOwnRows: [...hold.ownRows],
+        queuedWakeRows: queued.flatMap((r) => (mergedBatch(r) ?? [r]).map((wake) =>
+          [...new Set([...wakeRows(wake), ...(batchRowsOf(wake) ?? [])])])),
+        unstoredWritesMayExist: !!this.surgeryHold || this.surgeryHeldWrites.length > 0 || this.heldForRecovery.size > 0,
+        isSameHold: () => this.agents.get(agentName) === agent && agent.getContextManager() === cm
+          && this.budgetHolds.get(agentName) === hold,
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   /**

@@ -2649,9 +2649,13 @@ describe('a continuation refused for budget mid-turn waits idle too', () => {
     await withCompression({}, async (c) => {
       const t = await heldContinuation(c, { batch: ['fetch it', 'and this'] });
       try {
+        const witness = t.framework.getBudgetHoldWitness('prime')!;
+        assert.deepEqual(witness.standingRows, [t.rowWith('fetch it').id, t.rowWith('and this').id]);
+        assert.ok(witness.continuedOwnRows.includes(t.rowWith('Working').id));
         await t.framework.suppressMessages('prime', { messageIds: [t.rowWith('Working').id] });
         assert.ok(await pollUntil(() => t.of('inference:hold_ended').length === 1));
         assert.deepEqual(t.of('inference:hold_ended').map((e) => e.outcome), ['removed']);
+        assert.equal(witness.isSameHold(), false);
         fit(c, t);
         await t.framework.runUntilIdle();
         assert.ok(!t.stored().includes('Done after the restart'), "nothing runs once the turn's own round is gone");

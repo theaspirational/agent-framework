@@ -1,0 +1,1 @@
+- **Hosts:** `getBudgetHoldWitness(name)` can inspect a budget hold's recorded row IDs, visible queued wake marks and context cursor on demand. This is partial scheduler evidence, not permission to omit rows or rearm a turn. Hold behavior is unchanged.

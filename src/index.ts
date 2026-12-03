@@ -14,7 +14,7 @@ export {
   type WithheldCarriedBody,
   type WithheldReason,
 } from './answered-request.js';
-export type { RuntimeSettingsPreview, HostModeStatus, DeriveAgentOptions, HostCommandHandler, HostCommandParams, HostCommandResult, PrivateMainRoundOptions, PrivatePassHoldHandle } from './framework.js';
+export type { BudgetHoldWitness, RuntimeSettingsPreview, HostModeStatus, DeriveAgentOptions, HostCommandHandler, HostCommandParams, HostCommandResult, PrivateMainRoundOptions, PrivatePassHoldHandle } from './framework.js';
 export { Agent } from './agent.js';
 export { FLAT_MINIMUM_MS, type InferenceBoundsOptions } from './inference-bounds.js';
 export { storedInjectionMarkOf, type StoredInjectionMark } from './stored-injections.js';
