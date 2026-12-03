@@ -242,6 +242,109 @@ describe('assembled ordinary request admission (strategy admitAssembledRequest)'
     assert.equal(membrane.calls.length, 0);
   });
 
+  it('never parks what reading the verdict throws, even a getter\'s error named OverBudgetError: that is the error policy\'s', async () => {
+    const admission: Admission = {
+      verdict: () => ({
+        get admitted(): boolean { throw Object.assign(new Error('zz getter broke'), { name: 'OverBudgetError' }); },
+        reason: 'unread',
+      } as unknown as AssembledRequestAdmission),
+      asked: [], pressure: true,
+    };
+    const f = await boot(admission, 0);
+    send(f, 'hello getter');
+    await until(() => of('inference:exhausted').length === 1, 'the start to fail');
+    assert.deepEqual(of('inference:held'), [], 'not held');
+    assert.equal(holdOf(f), null);
+    assert.equal(policyErrors.length, 1);
+    assert.ok(!(policyErrors[0] instanceof AssembledRequestRefusedError));
+    assert.notEqual(policyErrors[0]!.name, 'OverBudgetError');
+    assert.match(String((policyErrors[0]!.cause as Error).message), /zz getter broke/);
+    assert.equal(membrane.calls.length, 0, 'nothing was sent');
+  });
+
+  it('never parks what looking up the hook throws: that is the error policy\'s', async () => {
+    const strategy = new PassthroughStrategy();
+    Object.defineProperty(strategy, 'admitAssembledRequest', {
+      get() { throw Object.assign(new Error('zz lookup broke'), { name: 'OverBudgetError' }); },
+    });
+    framework = await AgentFramework.create({
+      storePath: join(tempDir, 'store'),
+      membrane: membrane.asMembrane(),
+      agents: [{ name: 'scout', model: 'test-model', systemPrompt: 'You are scout.', strategy }],
+      modules: [ingress],
+      syncIntervalMs: 0,
+      maintenanceIntervalMs: 50,
+      errorPolicy: { maxRetries: 0, onInferenceError: (error: Error) => { policyErrors.push(error); return { retry: false }; } },
+    });
+    framework.onTrace((e) => traces.push(e));
+    (framework.getAgent('scout')!.getContextManager() as unknown as { isReady(): boolean }).isReady = () => false;
+    framework.start();
+    send(framework, 'hello lookup');
+    await until(() => of('inference:exhausted').length === 1, 'the start to fail');
+    assert.deepEqual(of('inference:held'), [], 'not held');
+    assert.equal(policyErrors.length, 1);
+    assert.ok(!(policyErrors[0] instanceof AssembledRequestRefusedError));
+    assert.match(String((policyErrors[0]!.cause as Error).message), /zz lookup broke/);
+    assert.equal(membrane.calls.length, 0);
+  });
+
+  it('fails a start whose hook answers a rejecting promise as no verdict, unparked, observing the rejection', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const admission: Admission = {
+        verdict: () => (async () => { throw Object.assign(new Error('zz async hook rejection'), { name: 'OverBudgetError' }); })() as unknown as AssembledRequestAdmission,
+        asked: [], pressure: true,
+      };
+      const f = await boot(admission, 0);
+      send(f, 'hello async');
+      await until(() => of('inference:exhausted').length === 1, 'the start to fail');
+      await sleep(50); // past the microtasks an unhandled rejection would be reported in
+      assert.deepEqual(of('inference:held'), [], 'not held');
+      assert.ok(policyErrors[0] instanceof TypeError, 'a thenable is not a verdict');
+      assert.match(policyErrors[0]!.message, /thenable/);
+      assert.equal(membrane.calls.length, 0);
+      assert.deepEqual(unhandled, [], 'the rejection was observed');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('fails a start whose hook answers a resolving promise of an admission as no verdict, unparked', async () => {
+    const admission: Admission = {
+      verdict: () => Promise.resolve({ admitted: true }) as unknown as AssembledRequestAdmission,
+      asked: [], pressure: true,
+    };
+    const f = await boot(admission, 0);
+    send(f, 'hello promise');
+    await until(() => of('inference:exhausted').length === 1, 'the start to fail');
+    assert.deepEqual(of('inference:held'), []);
+    assert.ok(policyErrors[0] instanceof TypeError);
+    assert.equal(membrane.calls.length, 0);
+  });
+
+  it('parks a refusal read through getters, with its figures', async () => {
+    const admission: Admission = {
+      verdict: () => ({
+        get admitted() { return false as const; },
+        get reason() { return 'zz via getters'; },
+        get budget() { return 10; },
+        get actual() { return 12; },
+      }),
+      asked: [], pressure: true,
+    };
+    const f = await boot(admission, 0);
+    send(f, 'hello getters');
+    await until(() => of('inference:held').length === 1, 'the refused turn to be held');
+    const held = of('inference:held')[0]!;
+    assert.equal(held.budget, 10);
+    assert.equal(held.actual, 12);
+    assert.match(String(held.error), /zz via getters/);
+    assert.deepEqual(policyErrors, []);
+    assert.equal(membrane.calls.length, 0);
+  });
+
   it('leaves a refusal while the strategy reports ready to the error policy, as an over-budget compile is (the hold could not release on evidence)', async () => {
     const admission: Admission = { verdict: () => ({ admitted: false, reason: 'zz refused while ready' }), asked: [], pressure: false };
     const f = await boot(admission, 0);

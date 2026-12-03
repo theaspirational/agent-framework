@@ -14,9 +14,20 @@
     (context ready, compression progress, settings change), so a refusing
     strategy should report not-ready while its pressure stands; a refusal the
     hold can't take goes to the error policy as an over-budget compile does.
-  - A hook that throws, or answers something other than a verdict, fails the
-    start as an ordinary error. What it throws is wrapped, so it is never
-    parked, whatever its name.
+  - A refused start leaves the record of stored injections as a refusing
+    compile does: the injection rows it stored still count as unsent, so the
+    hold takes them out of the window, the released request carries what is
+    current then, and an undo leaves no refused copy behind. Injections an
+    earlier request carried stay.
+  - A refusal that ends the turn (a terminal error-policy outcome) at a
+    guarded restart abandons the tool-result batch and recovery that restart
+    owned, so no unrelated later turn submits or accepts it. A hold or a
+    policy retry keeps the batch for the start that resumes it.
+  - A hook that throws (its lookup, its call, or a getter on its answer), or
+    answers something other than a verdict, fails the start as an ordinary
+    error. What it throws is wrapped, so it is never parked, whatever its
+    name. A thenable (an async hook) is not a verdict: it fails the start as
+    a TypeError, and its rejection is observed, never left unhandled.
   - Not asked: a Host's private rounds, auxiliary and compression calls,
     previews, ephemeral runs, and later rounds of a tool loop (membrane sends
     those from the opened stream without a new assembly).

@@ -571,6 +571,47 @@ describe('a turn refused for budget while compression is pending waits idle, and
     });
   });
 
+  it('takes the injections a start refused by its strategy\'s admission stored out of the window, keeping what an earlier request carried, so the released request has the new one only and an undo takes it', async () => {
+    const strategy = new PassthroughStrategy();
+    let refusing = false;
+    const asked: NormalizedRequest[] = [];
+    (strategy as unknown as { admitAssembledRequest: unknown }).admitAssembledRequest = (request: NormalizedRequest) => {
+      asked.push(structuredClone(request));
+      return refusing ? { admitted: false, reason: 'cap' } : { admitted: true };
+    };
+    let lesson = 'lesson one';
+    const policyErrors: Error[] = [];
+    const t = await resident({ strategy, context: () => lesson, replies: ['Hi', 'Answered go'], policyErrors });
+    (t.cm() as unknown as { isReady(): boolean }).isReady = () => !refusing;
+    try {
+      t.send('hello');
+      assert.ok(await pollUntil(() => t.stored().includes('Hi')));
+      assert.ok(requestText(t.turnCalls().at(-1)).includes('lesson one'));
+      refusing = true;
+      lesson = 'lesson two';
+      t.send('go');
+      assert.ok(await pollUntil(() => t.of('inference:held').length === 1));
+      assert.ok(requestText(asked.at(-1)).includes('lesson two'), 'the refused request carried the new injection');
+      assert.equal(t.turnCalls().length, 1, 'and was not sent');
+      assert.ok(!t.windowText().includes('lesson two'), "the refused start's injection left the window");
+      assert.ok(t.windowText().includes('lesson one'), 'the injection an earlier request carried stays');
+      lesson = 'lesson three';
+      refusing = false;
+      assert.ok(await pollUntil(() => t.stored().includes('Answered go')));
+      const released = requestText(t.turnCalls().at(-1));
+      assert.ok(released.includes('go'), 'the released request carries its wake');
+      assert.ok(released.includes('lesson three'), 'and the new injection');
+      assert.ok(!released.includes('lesson two'), 'and not the one no request carried');
+      assert.deepEqual(policyErrors, []);
+      assert.deepEqual(t.of('inference:exhausted'), []);
+      assert.ok(await pollUntil(() => !t.internal.hasTurn('prime')), 'the turn ended');
+      assert.equal(t.framework.undoLastTurn('prime').undone, true);
+      assert.ok(!t.windowText().includes('lesson three') && !t.windowText().includes('lesson two'), "the undo took the turn's injection, and the refused one is not left");
+    } finally {
+      await t.close();
+    }
+  });
+
   it('waits again in a new hold when a released start is refused while compression is still pending, its note counting from the first, with one alert, no failure marker and no hard-down', async () => {
     await withCompression({ fitAt: Infinity, stalled: false }, async (c) => {
       const t = await resident();

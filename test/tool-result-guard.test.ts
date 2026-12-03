@@ -127,13 +127,14 @@ class IngressObserver extends PassthroughStrategy {
   }
 }
 
-async function harness(scripts: NormalizedResponse[][], config: Partial<AgentConfig> = {}, results?: Record<string, ToolResult>) {
+async function harness(scripts: NormalizedResponse[][], config: Partial<AgentConfig> = {}, results?: Record<string, ToolResult>,
+  frameworkConfig: Partial<Parameters<typeof AgentFramework.create>[0]> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'af-tool-result-guard-')); dirs.push(dir);
   const membrane = new ScriptMembrane(scripts);
   const module = new ReadModule(results);
   const base = { storePath: join(dir, 'store'), membrane: membrane.asMembrane(),
     agents: [{ name: 'assistant', model: 'test', systemPrompt: 'system', ...config }], modules: [module], syncIntervalMs: 0 };
-  const framework = await AgentFramework.create(base);
+  const framework = await AgentFramework.create({ ...base, ...frameworkConfig });
   const run = async () => {
     framework.pushEvent({ type: 'external-message', source: 'test', content: 'read', metadata: {} });
     await framework.runUntilIdle();
@@ -4342,4 +4343,120 @@ test("storeResults tells the own-row sink of the results it stores, guarded or n
     guarded.storeResults(results('tu-3'), wire('tu-3'), [], undefined, undefined);
     assert.equal(told.length, 2, 'with the sink off, nothing is told');
   } finally { cm.close(); }
+});
+
+// A context strategy's admission (assembled-admission.ts) refusing the
+// ordinary start a guarded budget restart makes (maxStreamTokens: 1 restarts
+// after the tool round), with the predecessor's batch restored in the request.
+type Admitting = PassthroughStrategy & { admitAssembledRequest?: (request: NormalizedRequest) => unknown };
+const carriesPayload = (request: NormalizedRequest | undefined) => JSON.stringify(request?.messages ?? null).includes('payload-one');
+
+test('a guarded restart whose admission refusal ends the turn abandons its batch, so an unrelated later turn neither submits nor accepts it', async () => {
+  const strategy: Admitting = new PassthroughStrategy();
+  let refuse = true;
+  const asked: NormalizedRequest[] = [];
+  strategy.admitAssembledRequest = (request) => {
+    asked.push(structuredClone(request));
+    return refuse && carriesPayload(request) ? { admitted: false, reason: 'restart cap' } : { admitted: true };
+  };
+  const h = await harness([[calls('one')], [answer()]], { strategy, toolResultGuard: true, maxStreamTokens: 1 }, undefined,
+    { errorPolicy: { maxRetries: 0, onInferenceError: () => ({ retry: false }) } });
+  const events: string[] = [];
+  h.framework.onTrace((e) => events.push(e.type));
+  try {
+    await h.run();
+    const guard = h.framework.getAgent('assistant')!.toolResultGuard;
+    assert.ok(carriesPayload(asked.at(-1)), 'the refused restart carried the restored result');
+    assert.ok(events.includes('inference:exhausted'), 'the refusal (ready) went to the policy and ended the turn');
+    assert.ok(!events.includes('inference:held'));
+    assert.equal(h.membrane.requests.length, 1, 'the restart sent nothing');
+    assert.equal(guard.hasPending, false, 'the batch the restart owned was abandoned with it');
+    assert.equal(guard.recovering, false);
+    refuse = false;
+    h.framework.pushEvent({ type: 'external-message', source: 'test', content: 'new unrelated wake', metadata: {} });
+    await h.framework.runUntilIdle();
+    const sent = JSON.stringify(h.membrane.requests.at(-1));
+    assert.match(sent, /new unrelated wake/);
+    assert.doesNotMatch(sent, /payload-one/, 'the unrelated turn does not submit the abandoned original');
+    assert.notEqual(toolResults(h.framework)[0]?.content, 'payload-one', 'nor does its clean reply accept it into history');
+    assert.match(String(toolResults(h.framework)[0]?.content), /Tool result withheld by the guard/);
+    assert.deepEqual(h.module.calls, ['one'], 'the tool ran once');
+  } finally {
+    await h.framework.stop();
+  }
+});
+
+test('a guarded restart held by its admission keeps its batch unsubmitted, and on release sends it once and accepts it', async () => {
+  const strategy: Admitting = new PassthroughStrategy();
+  let pressure = false;
+  let gate = true;
+  const asked: NormalizedRequest[] = [];
+  strategy.admitAssembledRequest = (request) => {
+    asked.push(structuredClone(request));
+    if (gate && carriesPayload(request)) { pressure = true; return { admitted: false, reason: 'cap' }; }
+    return { admitted: true };
+  };
+  const h = await harness([[calls('one')], [answer()]], { strategy, toolResultGuard: true, maxStreamTokens: 1 });
+  const agent = h.framework.getAgent('assistant')!;
+  const guard = agent.toolResultGuard;
+  (agent.getContextManager() as unknown as { isReady(): boolean }).isReady = () => !pressure;
+  const events: string[] = [];
+  h.framework.onTrace((e) => events.push(e.type));
+  try {
+    h.framework.start();
+    h.framework.pushEvent({ type: 'external-message', source: 'test', content: 'read', metadata: {} });
+    const until = async (type: string) => {
+      const deadline = Date.now() + 5_000;
+      while (!events.includes(type)) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${type}`);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+    await until('inference:held');
+    assert.equal(h.membrane.requests.length, 1);
+    assert.equal(guard.hasPending, true, 'the hold keeps the batch');
+    assert.equal(guard.hasSubmittedPending, false, 'unsubmitted while held');
+    gate = false;
+    pressure = false;
+    await until('inference:completed');
+    assert.deepEqual(h.module.calls, ['one'], 'the tool ran once');
+    assert.equal(guard.hasPending, false);
+    assert.equal(toolResults(h.framework)[0]?.content, 'payload-one', 'accepted after the release');
+    assert.deepEqual(asked.at(-1)!.messages, h.membrane.requests[1]!.messages, 'the release sent what was admitted');
+    assert.ok(carriesPayload(h.membrane.requests[1]));
+    assert.ok(!events.includes('inference:exhausted'));
+  } finally {
+    await h.framework.stop();
+  }
+});
+
+test('a guarded restart its admission refuses once, retried by the policy, keeps its batch for the retry, which submits and accepts it once', async () => {
+  const strategy: Admitting = new PassthroughStrategy();
+  let refusals = 0;
+  strategy.admitAssembledRequest = (request) => {
+    if (carriesPayload(request) && refusals === 0) { refusals++; return { admitted: false, reason: 'cap once' }; }
+    return { admitted: true };
+  };
+  const policyErrors: Error[] = [];
+  const h = await harness([[calls('one')], [answer()]], { strategy, toolResultGuard: true, maxStreamTokens: 1 }, undefined, {
+    errorPolicy: { maxRetries: 1, onInferenceError: (error: Error, _agent: string, attempt: number) => {
+      policyErrors.push(error);
+      return attempt < 1 ? { retry: true, delayMs: 0 } : { retry: false };
+    } },
+  });
+  const events: string[] = [];
+  h.framework.onTrace((e) => events.push(e.type));
+  try {
+    await h.run();
+    assert.equal(refusals, 1);
+    assert.equal(policyErrors.length, 1, 'the refusal (ready) went to the policy, which retried');
+    assert.ok(!events.includes('inference:exhausted'));
+    assert.equal(h.membrane.requests.length, 2);
+    assert.ok(carriesPayload(h.membrane.requests[1]), 'the retry submitted the kept original');
+    assert.equal(h.framework.getAgent('assistant')!.toolResultGuard.hasPending, false);
+    assert.equal(toolResults(h.framework)[0]?.content, 'payload-one', 'and its clean reply accepted it');
+    assert.deepEqual(h.module.calls, ['one'], 'the tool ran once');
+  } finally {
+    await h.framework.stop();
+  }
 });

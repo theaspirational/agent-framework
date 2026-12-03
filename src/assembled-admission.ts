@@ -21,10 +21,19 @@
  * turn's checkpoint can't be dropped) goes to the error policy as an
  * over-budget compile refusal does.
  *
- * Only the verdict's refusal parks. The hook throwing, or answering anything
- * other than a verdict, is an ordinary failure of the start (the error
- * policy's): what it throws is wrapped, so nothing it throws is read as a
- * refusal.
+ * Only the verdict's refusal parks. The hook throwing (looking it up, calling
+ * it, or reading its answer's fields, a getter's throw included), or answering
+ * anything other than a verdict, is an ordinary failure of the start (the
+ * error policy's): what it throws is wrapped, so nothing it throws is read as
+ * a refusal. A thenable (an async hook, by mistake) is not a verdict either:
+ * it fails the start as a TypeError, and its rejection, if any, is observed,
+ * so it is never left unhandled.
+ *
+ * A refused start leaves the agent's record of stored injections as a compile
+ * that refused would (Agent.startStreamWithInjections): the rows its start
+ * stored still count as in no request, so a hold can take them out of the
+ * window (retractUnsentInjections) and the released start stores what is
+ * current then.
  *
  * Not asked: a request the framework doesn't start as an ordinary turn (a
  * Host's private rounds, auxiliary and compression calls, previews), an
@@ -75,43 +84,79 @@ export class AssembledRequestRefusedError extends Error {
 const finite = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 
+/** What the hook answered, read once inside the hook's exception boundary
+ *  (admitAssembledRequest): plain values, so nothing of the strategy's runs
+ *  after it. */
+type ReadVerdict =
+  | { kind: 'admitted' }
+  | { kind: 'refused'; reason: string; budget?: number; actual?: number }
+  | { kind: 'thenable' }
+  | { kind: 'malformed' };
+
+/** Read the hook's answer: each field once, into plain values. A thenable's
+ *  rejection is observed here, so an accidental async hook neither parks nor
+ *  leaves an unhandled rejection; it is not a verdict. May run the strategy's
+ *  getters, so it is called inside the hook's exception boundary. */
+function readVerdict(answer: unknown): ReadVerdict {
+  if (answer === null || (typeof answer !== 'object' && typeof answer !== 'function')) return { kind: 'malformed' };
+  const then = (answer as { then?: unknown }).then;
+  if (typeof then === 'function') {
+    (then as (onFulfilled: undefined, onRejected: () => void) => unknown).call(answer, undefined, () => {});
+    return { kind: 'thenable' };
+  }
+  if (typeof answer !== 'object') return { kind: 'malformed' };
+  const fields = answer as { admitted?: unknown; reason?: unknown; budget?: unknown; actual?: unknown };
+  const admitted = fields.admitted;
+  if (admitted === true) return { kind: 'admitted' };
+  if (admitted !== false) return { kind: 'malformed' };
+  const reason = fields.reason;
+  if (typeof reason !== 'string') return { kind: 'malformed' };
+  const budget = finite(fields.budget);
+  const actual = finite(fields.actual);
+  return {
+    kind: 'refused',
+    reason,
+    ...(budget !== undefined ? { budget } : {}),
+    ...(actual !== undefined ? { actual } : {}),
+  };
+}
+
 /**
  * Ask `strategy`'s `admitAssembledRequest`, if it has one. Returns when the
  * request is admitted or the strategy has no hook; throws
- * AssembledRequestRefusedError on a refusal; throws a plain Error, with the
- * hook's own throw as its `cause`, when the hook throws; throws a TypeError on
- * an answer that isn't a verdict.
+ * AssembledRequestRefusedError on a refusal; throws a plain Error, with what
+ * was thrown as its `cause`, when looking up the hook, calling it or reading
+ * its answer throws; throws a TypeError on an answer that isn't a verdict,
+ * a thenable included (its rejection is observed, never left unhandled).
  */
 export function admitAssembledRequest(
   strategy: unknown,
   request: Readonly<NormalizedRequest>,
   agentName: string,
 ): void {
-  const admitter = strategy as AssembledRequestAdmitter | null | undefined;
-  const hook = admitter?.admitAssembledRequest;
-  if (typeof hook !== 'function') return;
-  let verdict: unknown;
+  let verdict: ReadVerdict;
   try {
-    verdict = hook.call(admitter, request, { agentName });
+    // The lookup, the call and the reading of the answer may all run the
+    // strategy's code (a getter, say), so all three are inside the boundary.
+    const admitter = strategy as AssembledRequestAdmitter | null | undefined;
+    const hook = admitter?.admitAssembledRequest;
+    if (typeof hook !== 'function') return;
+    verdict = readVerdict(hook.call(admitter, request, { agentName }));
   } catch (error) {
-    // Wrapped, so nothing the hook throws (an error named OverBudgetError,
+    // Wrapped, so nothing the strategy throws (an error named OverBudgetError,
     // say) is classified as a refusal and parked.
     throw new Error(`agent ${agentName}: its context strategy's admitAssembledRequest threw, so the request is not sent`, { cause: error });
   }
-  if (verdict !== null && typeof verdict === 'object') {
-    const answer = verdict as { admitted?: unknown; reason?: unknown; budget?: unknown; actual?: unknown };
-    if (answer.admitted === true) return;
-    if (answer.admitted === false && typeof answer.reason === 'string') {
-      const budget = finite(answer.budget);
-      const actual = finite(answer.actual);
-      throw new AssembledRequestRefusedError(agentName, answer.reason, {
-        ...(budget !== undefined ? { budget } : {}),
-        ...(actual !== undefined ? { actual } : {}),
-      });
-    }
+  // Only a verdict read whole above refuses; the refusal is made here, out of
+  // the boundary, from plain values.
+  if (verdict.kind === 'admitted') return;
+  if (verdict.kind === 'refused') {
+    const { reason, kind: _kind, ...figures } = verdict;
+    throw new AssembledRequestRefusedError(agentName, reason, figures);
   }
-  throw new TypeError(
-    `agent ${agentName}: its context strategy's admitAssembledRequest answered neither { admitted: true } ` +
-    `nor { admitted: false, reason }, so the request is not sent`,
-  );
+  throw new TypeError(verdict.kind === 'thenable'
+    ? `agent ${agentName}: its context strategy's admitAssembledRequest answered a promise or other thenable, ` +
+      'which is not a verdict (admission is synchronous), so the request is not sent'
+    : `agent ${agentName}: its context strategy's admitAssembledRequest answered neither { admitted: true } ` +
+      `nor { admitted: false, reason }, so the request is not sent`);
 }

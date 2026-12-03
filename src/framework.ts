@@ -29361,6 +29361,20 @@ export class AgentFramework {
         if (this.activeTurnTokens.get(agent.name) === turnToken) {
           this.activeTurnTokens.delete(agent.name);
           this.activeTurnTriggers.delete(agent.name);
+          // The tool-result batch (and its recovery) a guarded restart's
+          // predecessor handed this start: the start ends with no successor,
+          // as an exhausted stream does in driveStream's finally, so it must
+          // not stay pending for an unrelated later turn to submit and
+          // accept. Only while this frame still owns the turn; a hold or a
+          // retry above returned or recursed before here and keeps it.
+          agent.toolResultGuard.recovering = false;
+          if (agent.toolResultGuard.hasPending) {
+            try {
+              agent.toolResultGuard.abandon('aborted');
+            } catch (guardError) {
+              console.error(`[tool-result-guard] agent=${agent.name} failed to record aborted batch:`, guardError);
+            }
+          }
         }
         // This start's own logical turn: a failure before its stream exists
         // settles it, and no other start's.

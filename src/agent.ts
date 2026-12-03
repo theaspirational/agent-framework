@@ -36,7 +36,7 @@ import {
   DEFAULT_TOOL_RESULT_INLINE_MAX_CHARS,
 } from './tool-result-history.js';
 import { appendAll } from './append-all.js';
-import { admitAssembledRequest } from './assembled-admission.js';
+import { admitAssembledRequest, AssembledRequestRefusedError } from './assembled-admission.js';
 
 export interface ActivationRequestOptions {
   /** The silent heartbeat tick this request answers, if any. */
@@ -2513,6 +2513,12 @@ export class Agent {
     this.lastStreamOutputTokens = 0;
     this.lastStreamUnreportedTokens = 0;
 
+    // What this start's compile will overwrite of the record of stored
+    // injections (noteRenderedInjections), kept for an admission that refuses
+    // the request: see below.
+    const injectionRecord = options.assembledAdmission === true
+      ? { unsentSince: new Map(this.unsentSince), rendered: this.renderedInjections }
+      : undefined;
     // Compiled only once each withheld stub's annotation has finished,
     // including one that began during the compile, and after a stub edit that
     // failed has been retried (see afterAnnotations).
@@ -2522,12 +2528,29 @@ export class Agent {
     // for it: it reads the request as it will be handed to membrane, the
     // guard's restored results in place. The guard's submission is recorded
     // only after it admits, so a refused request leaves the batch unsubmitted.
-    if (options.assembledAdmission === true) {
-      admitAssembledRequest(
-        (this.contextManager as unknown as { getStrategy?: () => unknown }).getStrategy?.(),
-        { ...request, messages: this.toolResultGuard.prepareRequest(request.messages) },
-        this.name,
-      );
+    if (injectionRecord) {
+      try {
+        admitAssembledRequest(
+          (this.contextManager as unknown as { getStrategy?: () => unknown }).getStrategy?.(),
+          { ...request, messages: this.toolResultGuard.prepareRequest(request.messages) },
+          this.name,
+        );
+      } catch (error) {
+        // A refused request was never sent, so its compile's record goes back
+        // to what it was, as when a compile refuses (it records nothing): the
+        // rows this start stored count as in no request again, which a budget
+        // hold retracts and the next start stores afresh, and the injections
+        // an earlier request carried stay carried. A branch's point set since
+        // is kept. Only the typed refusal; a throwing hook fails the start as
+        // any failure after a compile does.
+        if (error instanceof AssembledRequestRefusedError) {
+          for (const [branch, since] of injectionRecord.unsentSince) {
+            if (!this.unsentSince.has(branch)) this.unsentSince.set(branch, since);
+          }
+          this.renderedInjections = injectionRecord.rendered;
+        }
+        throw error;
+      }
     }
     request.messages = this.toolResultGuard.prepareRequest(request.messages, true);
 
