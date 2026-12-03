@@ -36,7 +36,7 @@ import {
   DEFAULT_TOOL_RESULT_INLINE_MAX_CHARS,
 } from './tool-result-history.js';
 import { appendAll } from './append-all.js';
-import { admitAssembledRequest, AssembledRequestRefusedError } from './assembled-admission.js';
+import { admitAssembledRequest, AssembledRequestRefusedError, ON_ASSEMBLED_ADMISSION_REFUSAL } from './assembled-admission.js';
 import { prepareAnsweredRequest, answeredRequestNoterOf, type AnsweredRequestEvidence, type FinishAnsweredRequest } from './answered-request.js';
 
 export interface ActivationRequestOptions {
@@ -64,6 +64,8 @@ export interface ActivationRequestOptions {
    *  one, before the stream is opened (assembled-admission.ts). The
    *  framework's ordinary turn starts pass it; nothing else does. */
   assembledAdmission?: boolean;
+  /** @internal Report only this start's own assembled-admission verdict refusal. */
+  [ON_ASSEMBLED_ADMISSION_REFUSAL]?: (error: AssembledRequestRefusedError) => void;
   /** `true`: keep what the compile carried for the context strategy's
    *  `noteAnsweredRequest`, if it has one (answered-request.ts). The
    *  framework's ordinary turn starts pass it; nothing else does. */
@@ -2578,6 +2580,7 @@ export class Agent {
           (this.contextManager as unknown as { getStrategy?: () => unknown }).getStrategy?.(),
           { ...request, messages: this.toolResultGuard.prepareRequest(request.messages) },
           this.name,
+          options[ON_ASSEMBLED_ADMISSION_REFUSAL],
         );
       } catch (error) {
         // A refused request was never sent, so its compile's record goes back

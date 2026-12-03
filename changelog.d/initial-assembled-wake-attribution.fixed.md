@@ -1,0 +1,1 @@
+- Budget-hold witnesses report original assembled wake marks only for a refusal from that start's own admission verdict, not when raw compilation rethrows a previous start's refusal. The raw refusal can still park as before.

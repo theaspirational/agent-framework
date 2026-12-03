@@ -177,7 +177,7 @@ import { ProviderWaits, EVERY_MODEL, isReleaseModel, withoutControls, type Provi
 import type { WorkspaceModule } from './modules/workspace/index.js';
 import { Refusal, errnoCode, errnoWayOn, systemWords } from './modules/workspace/answers.js';
 import { TOOL_RESULT_GUARD_AUDIT_STATE, type ToolResultGuard, type WithheldSpill } from './tool-result-guard.js';
-import { AssembledRequestRefusedError, takeAssembledAdmissionRefusal } from './assembled-admission.js';
+import { AssembledRequestRefusedError, ON_ASSEMBLED_ADMISSION_REFUSAL } from './assembled-admission.js';
 import { answeredRequestReceipt, type AnsweredRequestEvidence } from './answered-request.js';
 import {
   goesNative,
@@ -29127,6 +29127,9 @@ export class AgentFramework {
         : turnLocus ?? null;
     if (earlyTypingChannel) this.showTurnTyping(routing, earlyTypingChannel);
 
+    // A compile can propagate a typed refusal from a different start. Only
+    // this invocation's admission verdict can qualify its original wake.
+    let admissionRefusal: AssembledRequestRefusedError | undefined;
     try {
       const { requestSnapshot, compressionTools, tools } = this.activationTools(agent);
 
@@ -29220,7 +29223,11 @@ export class AgentFramework {
         // where a refusal can be budget-held (holdForBudgetRefusal). An
         // ephemeral run has no budget hold, so it isn't asked.
         // So is the strategy's answered-request receipt (answered-request.ts).
-        ...(this.ephemeralRuns.has(agent.name) ? {} : { assembledAdmission: true, answeredReceipt: true }),
+        ...(this.ephemeralRuns.has(agent.name) ? {} : {
+          assembledAdmission: true,
+          answeredReceipt: true,
+          [ON_ASSEMBLED_ADMISSION_REFUSAL]: (error: AssembledRequestRefusedError) => { admissionRefusal = error; },
+        }),
       });
       if (trigger) delete (trigger as MarkedRequest)[BUDGET_WAIT];
       // Each later round this stream sends is noted as it goes (noteRoundSent).
@@ -29356,7 +29363,6 @@ export class AgentFramework {
       // (Retries below restart it; stopTyping is idempotent.)
       this.channelRegistry?.stopTyping();
       const err = error instanceof Error ? error : new Error(String(error));
-      const assembledRefusal = takeAssembledAdmissionRefusal(err);
       this.emitTrace({
         type: 'inference:failed',
         agentName: agent.name,
@@ -29393,7 +29399,7 @@ export class AgentFramework {
 
       const retry = trigger && withTurnCarry(trigger, carry);
       const asTransient = this.takeAsTransient(agent.name, err, trigger);
-      const initialAssembledRefusal = assembledRefusal && opensTurn && attempt === 0
+      const initialAssembledRefusal = err === admissionRefusal && opensTurn && attempt === 0
         && !isTurnContinuation(trigger?.reason ?? '') && trigger?.reason !== AUTO_CONTINUE_REASON
         && !trigger?.suppressProse && !isRearmed(trigger) && this.activeTurnTokens.get(agent.name) === turnToken;
       if (this.holdForBudgetRefusal(agent, err, retry, checkpoint, routing, compileBaseline, initialAssembledRefusal, () => {

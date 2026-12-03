@@ -82,14 +82,8 @@ export class AssembledRequestRefusedError extends Error {
   }
 }
 
-// The public error class also classifies compile failures. Only errors made
-// from a verdict here identify the assembled-admission boundary for a witness.
-const admissionRefusals = new WeakSet<Error>();
-
-/** @internal Consume the origin mark; a later throw of the error is not a new verdict. */
-export function takeAssembledAdmissionRefusal(error: Error): boolean {
-  return admissionRefusals.delete(error);
-}
+/** @internal Start option for reporting a refusal made by this invocation's verdict. */
+export const ON_ASSEMBLED_ADMISSION_REFUSAL = Symbol('on-assembled-admission-refusal');
 
 const finite = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isFinite(value) ? value : undefined;
@@ -155,6 +149,7 @@ export function admitAssembledRequest(
   strategy: unknown,
   request: Readonly<NormalizedRequest>,
   agentName: string,
+  onRefusal?: (error: AssembledRequestRefusedError) => void,
 ): void {
   let verdict: ReadVerdict;
   try {
@@ -175,7 +170,7 @@ export function admitAssembledRequest(
   if (verdict.kind === 'refused') {
     const { reason, kind: _kind, ...figures } = verdict;
     const error = new AssembledRequestRefusedError(agentName, reason, figures);
-    admissionRefusals.add(error);
+    onRefusal?.(error);
     throw error;
   }
   throw new TypeError(verdict.kind === 'thenable'

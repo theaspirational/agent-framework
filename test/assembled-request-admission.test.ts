@@ -16,7 +16,7 @@ import vm from 'node:vm';
 import { PassthroughStrategy } from '@animalabs/context-manager';
 import type { ContentBlock, NormalizedMessage, NormalizedRequest, YieldingStream } from '@animalabs/membrane';
 import { AgentFramework, AssembledRequestRefusedError } from '../src/index.js';
-import type { AssembledRequestAdmission, HeartbeatWake, Module, ProcessEvent, TraceEvent } from '../src/index.js';
+import type { AssembledRequestAdmission, AssembledRequestAdmitter, HeartbeatWake, Module, ProcessEvent, TraceEvent } from '../src/index.js';
 import { createMockResponse, MockMembrane } from './helpers/mock-membrane.js';
 
 const text = (t: string): ContentBlock => ({ type: 'text', text: t } as ContentBlock);
@@ -329,6 +329,36 @@ describe('assembled ordinary request admission (strategy admitAssembledRequest)'
     assert.equal('initialAssembledWakeRows' in witness, false);
     assert.equal(ordinaryCalls().length, 0);
     assert.deepEqual(policyErrors, []);
+  });
+
+  it('does not label a raw compile hold forwarding another start\'s actual admission refusal', async () => {
+    const admission: Admission = {
+      verdict: () => ({ admitted: false, reason: 'refused by an earlier direct start' }),
+      asked: [], pressure: true,
+    };
+    const f = await boot(admission);
+    const agent = f.getAgent('scout')!;
+    const cm = agent.getContextManager();
+    const oldError = await agent.startStreamWithInjections([], undefined, undefined, [], { assembledAdmission: true })
+      .catch((error: unknown) => error);
+    assert.ok(oldError instanceof AssembledRequestRefusedError);
+    assert.equal(admission.asked.length, 1, 'the direct start reached admission');
+    assert.equal(f.getBudgetHoldWitness('scout'), undefined, 'the direct start did not park');
+
+    delete (cm.getStrategy() as AssembledRequestAdmitter).admitAssembledRequest;
+    let rawCompiles = 0;
+    cm.compile = async () => { rawCompiles++; throw oldError; };
+    send(f, 'unrelated module wake');
+    await until(() => of('inference:held').length === 1, 'forwarded raw refusal to park');
+    const witness = f.getBudgetHoldWitness('scout');
+    assert.ok(witness);
+    assert.equal(of('inference:held')[0]!.errorType, 'over_budget');
+    assert.equal(rawCompiles, 1);
+    assert.equal(admission.asked.length, 1, 'the later start did not reach admission');
+    assert.equal(membrane.calls.length, 0);
+    assert.deepEqual(policyErrors, []);
+    assert.equal('initialAssembledWakeRows' in witness, false,
+      'the raw hold must not borrow a previous start’s admission evidence');
   });
 
   it('a default strategy without the admission hook sends as before', async () => {
