@@ -2566,6 +2566,28 @@ describe("the hold's note is stored at its release, where its turn's request rea
 });
 
 describe('a continuation refused for budget mid-turn waits idle too', () => {
+  it('does not label a typed assembled refusal of a budget restart as initial', async () => {
+    await withCompression({ refuseFrom: Infinity }, async () => {
+      let asked = 0;
+      const strategy = Object.assign(new PassthroughStrategy(), {
+        admitAssembledRequest: () => ++asked === 1 ? { admitted: true } : { admitted: false, reason: 'restart over cap' },
+      });
+      const t = await resident({ restart: true, strategy });
+      try {
+        const ids = t.batchForPrime(['fetch from a marked wake']);
+        assert.ok(await pollUntil(() => t.of('inference:held').length === 1), 'budget restart parked');
+        const witness = t.framework.getBudgetHoldWitness('prime')!;
+        assert.equal(asked, 2, 'initial admission and typed refusal on restart');
+        assert.equal(t.turnCalls().length, 1, 'only the initial request opened a transport');
+        assert.deepEqual(witness.standingRows, ids);
+        assert.ok(witness.continuedOwnRows.includes(t.rowWith('Working').id));
+        assert.equal('initialAssembledWakeRows' in witness, false);
+      } finally {
+        await t.close();
+      }
+    });
+  });
+
   async function heldContinuation(c: Compression, options: { gate?: boolean; replies?: Reply[]; policy?: { shouldInfer(agentName: string, requests: Array<Record<string, unknown>>): boolean }; watch?: (t: Resident) => void; batch?: string[] } = {}) {
     c.refuseFrom = 2;
     const t = await resident({

@@ -1,0 +1,1 @@
+- The on-demand budget-hold witness now preserves recorded original wake row marks for an initial ordinary turn parked by assembled-request admission, separately from later queued wakes. These marks are partial planning evidence, not a dependency list.

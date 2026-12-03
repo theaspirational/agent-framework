@@ -16,7 +16,7 @@ import vm from 'node:vm';
 import { PassthroughStrategy } from '@animalabs/context-manager';
 import type { ContentBlock, NormalizedMessage, NormalizedRequest, YieldingStream } from '@animalabs/membrane';
 import { AgentFramework, AssembledRequestRefusedError } from '../src/index.js';
-import type { AssembledRequestAdmission, InferenceRequest, Module, ProcessEvent, TraceEvent } from '../src/index.js';
+import type { AssembledRequestAdmission, HeartbeatWake, Module, ProcessEvent, TraceEvent } from '../src/index.js';
 import { createMockResponse, MockMembrane } from './helpers/mock-membrane.js';
 
 const text = (t: string): ContentBlock => ({ type: 'text', text: t } as ContentBlock);
@@ -115,6 +115,19 @@ describe('assembled ordinary request admission (strategy admitAssembledRequest)'
   const send = (f: AgentFramework, body: string) => f.pushEvent({
     type: 'external-message', source: 'test', content: [text(body)], metadata: {}, triggerInference: true,
   } as unknown as ProcessEvent);
+  // Invoke the framework's actual delivery callback offline, without a clock,
+  // connector or manufactured scheduler marks.
+  const deliver = (f: AgentFramework, body: string, silent = false) => {
+    (f as unknown as { deliverHeartbeat(wake: HeartbeatWake): void }).deliverHeartbeat({
+      kind: 'heartbeat', reason: 'manual', text: body, eventId: body, silent,
+    });
+  };
+  const idOf = (f: AgentFramework, body: string) => {
+    const row = f.getAgent('scout')!.getContextManager().getAllMessages().find((row) =>
+      row.content.some((block) => block.type === 'text' && block.text === body));
+    assert.ok(row, 'fixture row exists');
+    return row.id;
+  };
   const of = (type: string) => traces.filter((e) => e.type === type) as unknown as Array<Record<string, unknown>>;
   const ordinaryCalls = (): NormalizedRequest[] => membrane.calls.filter((r) => !isPrivate(r));
   const stored = (f: AgentFramework) => JSON.stringify(f.getAgent('scout')!.getContextManager().getAllMessages());
@@ -196,23 +209,16 @@ describe('assembled ordinary request admission (strategy admitAssembledRequest)'
     const admission: Admission = { verdict: () => ({ admitted: true }), asked: [], pressure: false };
     const f = await boot(admission);
     const cm = f.getAgent('scout')!.getContextManager();
-    const idOf = (body: string) => cm.getAllMessages().find((row) =>
-      row.content.some((block) => block.type === 'text' && block.text === body))?.id;
-    // This module event's wake is unmarked. Stage known marks explicitly to
-    // exercise positive scheduler evidence without requiring a connector.
     const markedWake = (body: string) => {
-      const id = cm.addMessage('User', [text(body)]);
-      (f as unknown as { pendingRequests: InferenceRequest[] }).pendingRequests.push({
-        agentName: 'scout', reason: 'fixture row wake', source: 'test', timestamp: Date.now(), readsRow: id,
-      });
-      return id;
+      deliver(f, body);
+      return idOf(f, body);
     };
 
     assert.equal(f.getBudgetHoldWitness('scout'), undefined);
     membrane.pushResponse(createMockResponse([text('history reply')]));
     send(f, 'answered history');
     await until(() => of('inference:completed').length === 1, 'history to complete');
-    const history = idOf('answered history');
+    const history = idOf(f, 'answered history');
     const noWake = cm.addMessage('User', [text('unanswered without wake')]);
     assert.ok(history);
 
@@ -225,6 +231,7 @@ describe('assembled ordinary request admission (strategy admitAssembledRequest)'
     assert.deepEqual(first.standingRows, [original]);
     assert.deepEqual(first.continuedOwnRows, []);
     assert.deepEqual(first.queuedWakeRows, []);
+    assert.deepEqual(first.initialAssembledWakeRows, [{ readRows: [original], batchLineRows: [] }]);
     assert.equal(first.isSameHold(), true);
 
     const late = markedWake('accepted later');
@@ -233,19 +240,50 @@ describe('assembled ordinary request admission (strategy admitAssembledRequest)'
     assert.deepEqual(second.branch, first.branch);
     assert.deepEqual(second.standingRows, [original]);
     assert.deepEqual(second.queuedWakeRows, [[late]]);
+    assert.deepEqual(second.initialAssembledWakeRows, first.initialAssembledWakeRows, 'late ingress is not original');
     assert.deepEqual(first.queuedWakeRows, [], 'an observation is detached from the queue');
     assert.equal(first.isSameHold(), true, 'identity is not freshness');
+    const holds = (f as unknown as { budgetHolds: Map<string, { wakes: unknown[] }> }).budgetHolds;
+    await until(() => holds.get('scout')?.wakes.length === 1, 'scheduler to take the late wake into the hold');
+    const afterPass = f.getBudgetHoldWitness('scout')!;
+    assert.deepEqual(afterPass.queuedWakeRows, [[late]]);
+    assert.deepEqual(afterPass.initialAssembledWakeRows, first.initialAssembledWakeRows);
     assert.ok(![...second.standingRows, ...second.queuedWakeRows.flat()].includes(history));
     assert.ok(![...second.standingRows, ...second.queuedWakeRows.flat()].includes(noWake));
     assert.ok(JSON.stringify(admission.asked[1]!.messages).includes('unanswered without wake'));
     assert.doesNotMatch(JSON.stringify(second), /private refusal text|unanswered without wake|original wake|accepted later/);
-    assert.doesNotMatch(JSON.stringify(f.healthSnapshot()), /standingRows|queuedWakeRows/);
+    assert.doesNotMatch(JSON.stringify(f.healthSnapshot()), /standingRows|queuedWakeRows|initialAssembledWakeRows/);
+    assert.doesNotMatch(JSON.stringify(traces), /initialAssembledWakeRows/);
     assert.equal(ordinaryCalls().length, 1, 'observation does not release or send the held turn');
 
     assert.equal(f.abortInference('scout'), true);
     assert.equal(first.isSameHold(), false);
     assert.equal(second.isSameHold(), false);
     assert.equal(f.getBudgetHoldWitness('scout'), undefined);
+  });
+
+  it('captures distinct merged constituent marks and an unmarked constituent before clearing the active trigger', async () => {
+    const admission: Admission = { verdict: () => ({ admitted: false, reason: 'over cap' }), asked: [], pressure: true };
+    const f = await boot(admission);
+    deliver(f, 'first marked');
+    deliver(f, 'unmarked silent tick', true);
+    deliver(f, 'second marked');
+    const expected = [
+      { readRows: [idOf(f, 'first marked')], batchLineRows: [] },
+      { readRows: [], batchLineRows: [] },
+      { readRows: [idOf(f, 'second marked')], batchLineRows: [] },
+    ];
+    await until(() => of('inference:held').length === 1, 'merged start to park');
+    const witness = f.getBudgetHoldWitness('scout')!;
+    assert.equal(f.getActiveTurnTrigger('scout'), undefined);
+    assert.deepEqual(witness.standingRows, [], 'the merge kept no shared read mark');
+    assert.deepEqual(witness.initialAssembledWakeRows, expected);
+    assert.deepEqual(witness.queuedWakeRows, []);
+    (witness.initialAssembledWakeRows![0]!.readRows as string[]).pop();
+    assert.deepEqual(f.getBudgetHoldWitness('scout')?.initialAssembledWakeRows, expected, 'no alias to parked evidence');
+    assert.equal(admission.asked.length, 1);
+    assert.equal(ordinaryCalls().length, 0);
+    assert.deepEqual(policyErrors, []);
   });
 
   it('a fresh recompile includes the rearm note and can refuse again before any transport', async () => {
@@ -261,6 +299,7 @@ describe('assembled ordinary request admission (strategy admitAssembledRequest)'
     await until(() => of('inference:held').length === 1, 'initial hold');
     const first = f.getBudgetHoldWitness('scout')!;
     assert.deepEqual(first.standingRows, [], 'an actual module wake need not have an ID mark');
+    assert.deepEqual(first.initialAssembledWakeRows, [{ readRows: [], batchLineRows: [] }]);
     send(f, 'wake accepted while held');
     await until(() => !!f.getBudgetHoldWitness('scout')?.queuedWakeRows.length, 'second wake to be queued');
     assert.deepEqual(f.getBudgetHoldWitness('scout')?.queuedWakeRows, [[]], 'unmarked is not no input');
@@ -269,6 +308,7 @@ describe('assembled ordinary request admission (strategy admitAssembledRequest)'
     await until(() => of('inference:held').length === 2, 'the fresh compile to refuse and rehold');
     assert.equal(first.isSameHold(), false, 'a new hold, not the first hold reused');
     assert.equal(f.getBudgetHoldWitness('scout')?.isSameHold(), true);
+    assert.equal('initialAssembledWakeRows' in f.getBudgetHoldWitness('scout')!, false, 'a rehold is not initial');
     const recompiled = JSON.stringify(admission.asked[1]!.messages);
     assert.match(recompiled, /wake for next compile/);
     assert.match(recompiled, /wake accepted while held/);
@@ -277,19 +317,32 @@ describe('assembled ordinary request admission (strategy admitAssembledRequest)'
     assert.deepEqual(policyErrors, []);
   });
 
-  it('a strategy without the hook is unchanged, and a private round is never asked', async () => {
+  it('does not label a no-hook raw compile hold as an assembled refusal, even with the typed error class', async () => {
+    const f = await boot();
+    const cm = f.getAgent('scout')!.getContextManager();
+    cm.isReady = () => false;
+    cm.compile = async () => { throw new AssembledRequestRefusedError('scout', 'thrown by compile'); };
+    deliver(f, 'raw compile wake');
+    await until(() => of('inference:held').length === 1, 'raw refusal to park');
+    const witness = f.getBudgetHoldWitness('scout')!;
+    assert.deepEqual(witness.standingRows, [idOf(f, 'raw compile wake')]);
+    assert.equal('initialAssembledWakeRows' in witness, false);
+    assert.equal(ordinaryCalls().length, 0);
+    assert.deepEqual(policyErrors, []);
+  });
+
+  it('a default strategy without the admission hook sends as before', async () => {
     const f = await boot();
     membrane.pushResponse(createMockResponse([text('plain reply')]));
     send(f, 'hello plain');
     await until(() => of('inference:completed').length === 1, 'the plain turn to complete');
     assert.equal(ordinaryCalls().length, 1);
     assert.deepEqual(of('inference:held'), []);
-    await f.stop();
-    framework = undefined;
+    assert.equal(f.getBudgetHoldWitness('scout'), undefined);
+  });
 
+  it('a private round is never asked', async () => {
     // A refusing hook under pressure: the Host's private round still sends.
-    membrane = new MockMembrane();
-    traces = [];
     const admission: Admission = { verdict: () => ({ admitted: false, reason: 'zz refuse all' }), asked: [], pressure: true };
     const g = await boot(admission);
     const pass = await g.openPrivateMainRound('scout');

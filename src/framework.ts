@@ -177,7 +177,7 @@ import { ProviderWaits, EVERY_MODEL, isReleaseModel, withoutControls, type Provi
 import type { WorkspaceModule } from './modules/workspace/index.js';
 import { Refusal, errnoCode, errnoWayOn, systemWords } from './modules/workspace/answers.js';
 import { TOOL_RESULT_GUARD_AUDIT_STATE, type ToolResultGuard, type WithheldSpill } from './tool-result-guard.js';
-import { AssembledRequestRefusedError } from './assembled-admission.js';
+import { AssembledRequestRefusedError, takeAssembledAdmissionRefusal } from './assembled-admission.js';
 import { answeredRequestReceipt, type AnsweredRequestEvidence } from './answered-request.js';
 import {
   goesNative,
@@ -1428,6 +1428,15 @@ function budgetWaitOf(request: InferenceRequest | undefined): BudgetWait | undef
 function wakeRows(request: InferenceRequest | undefined): string[] {
   if (request?.readsRow !== undefined) return [request.readsRow];
   return (request?.readsRows ?? []).map(({ row }) => row);
+}
+
+/** Use the members, not the merge's routing projection or shared read mark. */
+function originalWakeMarks(request: InferenceRequest): OriginalWakeMarks[] {
+  const batch = mergedBatch(request);
+  return batch?.length ? batch.flatMap(originalWakeMarks) : [{
+    readRows: [...new Set(wakeRows(request))],
+    batchLineRows: [...new Set(batchRowsOf(request))],
+  }];
 }
 
 function turnCarryOf(request: InferenceRequest | undefined): TurnCarry | undefined {
@@ -3268,6 +3277,11 @@ interface BudgetHoldBaseline {
   settings: number;
 }
 
+interface OriginalWakeMarks {
+  readonly readRows: readonly string[];
+  readonly batchLineRows: readonly string[];
+}
+
 interface BudgetHold {
   startedAt: number;
   wait: BudgetWait;
@@ -3277,6 +3291,7 @@ interface BudgetHold {
   standsOn: string[];
   /** A continued turn's own rows since its start. Any one leaving drops it. */
   ownRows: string[];
+  initialAssembledWakeRows?: readonly OriginalWakeMarks[] | null;
   wakes: InferenceRequest[];
   errorType: 'over_budget' | 'context_refusal';
   reason: string;
@@ -3308,6 +3323,16 @@ export interface BudgetHoldWitness {
   readonly standingRows: readonly string[];
   /** Own rows recorded for a continued turn. */
   readonly continuedOwnRows: readonly string[];
+  /**
+   * Present only for a typed admission refusal that parked an initial
+   * ordinary start (not a continuation, retry or rehold). Captured at
+   * parking, separately from the later queue. Null means no trigger was
+   * available. Each recorded wake keeps its own marks, including empty
+   * lists (no mark known). Batch-line IDs can name rows without a read mark.
+   * Neither list establishes dependencies, revisions, source delivery, fit,
+   * freshness or permission to omit anything.
+   */
+  readonly initialAssembledWakeRows?: readonly OriginalWakeMarks[] | null;
   /** Known row marks per visible queued wake. An empty inner list means no mark, not no input. */
   readonly queuedWakeRows: readonly (readonly string[])[];
   /** Some writes may be unaddressable by row id while surgery or recovery holds them. */
@@ -5024,6 +5049,12 @@ export class AgentFramework {
         contextSettingsChanges: agent.contextSettingsChanges(),
         standingRows: [...hold.standsOn],
         continuedOwnRows: [...hold.ownRows],
+        ...(hold.initialAssembledWakeRows !== undefined ? {
+          initialAssembledWakeRows: hold.initialAssembledWakeRows?.map(({ readRows, batchLineRows }) => ({
+            readRows: [...readRows],
+            batchLineRows: [...batchLineRows],
+          })) ?? null,
+        } : {}),
         queuedWakeRows: queued.flatMap((r) => (mergedBatch(r) ?? [r]).map((wake) =>
           [...new Set([...wakeRows(wake), ...(batchRowsOf(wake) ?? [])])])),
         unstoredWritesMayExist: !!this.surgeryHold || this.surgeryHeldWrites.length > 0 || this.heldForRecovery.size > 0,
@@ -7793,6 +7824,7 @@ export class AgentFramework {
     checkpoint: RecordedTurnCheckpoint | undefined,
     routing: TurnRouting,
     baseline: BudgetHoldBaseline | undefined,
+    initialAssembledRefusal: boolean,
     closeWindow: () => void,
   ): boolean {
     const { errorType } = this.classifyInferenceError(error);
@@ -7814,6 +7846,11 @@ export class AgentFramework {
     const { standsOn, ownRows } = !continuesTurn(turn) && carried
       ? { standsOn: [...(carried.rows ?? [])], ownRows: [] }
       : this.rowsTurnStandsOn(agent, turn, routing);
+    // The local retry has already dropped read marks and its merged batch.
+    // The active frame still owns the original trigger until closeWindow.
+    const original = initialAssembledRefusal && !carried && !continuesTurn(turn)
+      ? this.activeTurnTriggers.get(agent.name) ?? null
+      : undefined;
     const wait: BudgetWait = {
       since: carried?.since ?? startedAt,
       ...(!continuesTurn(turn) && standsOn.length > 0 ? { rows: standsOn } : {}),
@@ -7827,6 +7864,7 @@ export class AgentFramework {
       turn,
       standsOn,
       ownRows,
+      ...(original !== undefined ? { initialAssembledWakeRows: original ? originalWakeMarks(original) : null } : {}),
       wakes: [],
       errorType,
       reason: boundFailureText(String(error.message)),
@@ -29318,6 +29356,7 @@ export class AgentFramework {
       // (Retries below restart it; stopTyping is idempotent.)
       this.channelRegistry?.stopTyping();
       const err = error instanceof Error ? error : new Error(String(error));
+      const assembledRefusal = takeAssembledAdmissionRefusal(err);
       this.emitTrace({
         type: 'inference:failed',
         agentName: agent.name,
@@ -29354,7 +29393,10 @@ export class AgentFramework {
 
       const retry = trigger && withTurnCarry(trigger, carry);
       const asTransient = this.takeAsTransient(agent.name, err, trigger);
-      if (this.holdForBudgetRefusal(agent, err, retry, checkpoint, routing, compileBaseline, () => {
+      const initialAssembledRefusal = assembledRefusal && opensTurn && attempt === 0
+        && !isTurnContinuation(trigger?.reason ?? '') && trigger?.reason !== AUTO_CONTINUE_REASON
+        && !trigger?.suppressProse && !isRearmed(trigger) && this.activeTurnTokens.get(agent.name) === turnToken;
+      if (this.holdForBudgetRefusal(agent, err, retry, checkpoint, routing, compileBaseline, initialAssembledRefusal, () => {
         if (this.checkAhead.get(agent) === checkWindow) this.checkAhead.delete(agent);
         if (this.activeTurnTokens.get(agent.name) === turnToken) {
           this.activeTurnTokens.delete(agent.name);
