@@ -2,7 +2,7 @@
 export * from './types/index.js';
 
 // Core classes
-export { AgentFramework, AgentStoppedError, BudgetPreflightError, DefaultErrorPolicy, PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS, ProviderWaitNotSleptError, QuiesceBlockedError, ResumeBlockedError } from './framework.js';
+export { AgentFramework, AgentStoppedError, BudgetPreflightError, DefaultErrorPolicy, PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS, PrivateRoundDeferredError, ProviderWaitNotSleptError, QuiesceBlockedError, ResumeBlockedError } from './framework.js';
 export { isReasoningLoss } from './reasoning-loss.js';
 export { AssembledRequestRefusedError, type AssembledRequestAdmission, type AssembledRequestAdmissionContext, type AssembledRequestAdmitter } from './assembled-admission.js';
 export {
@@ -14,7 +14,7 @@ export {
   type WithheldCarriedBody,
   type WithheldReason,
 } from './answered-request.js';
-export type { BudgetHoldWitness, RuntimeSettingsPreview, HostModeStatus, DeriveAgentOptions, HostCommandHandler, HostCommandParams, HostCommandResult, PrivateMainRoundOptions, PrivatePassHoldHandle } from './framework.js';
+export type { BudgetHoldWitness, RuntimeSettingsPreview, HostModeStatus, DeriveAgentOptions, HostCommandHandler, HostCommandParams, HostCommandResult, PrivateMainRoundOptions, PrivatePassHoldHandle, PrivateRoundDeferralReason } from './framework.js';
 export { Agent } from './agent.js';
 export { FLAT_MINIMUM_MS, type InferenceBoundsOptions } from './inference-bounds.js';
 export { storedInjectionMarkOf, type StoredInjectionMark } from './stored-injections.js';
