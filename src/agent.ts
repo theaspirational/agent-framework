@@ -154,6 +154,7 @@ import type {
   AutoContinueConfig,
   AgentState,
   SameRoundThinkTextPolicy,
+  SameRoundSkipReplyTextPolicy,
   SameRoundThinkTextPolicySource,
   PendingToolCall,
   CompletedToolCall,
@@ -210,7 +211,7 @@ export function assertThinkingBinding(setting: string, value: AgentConfig['think
 }
 
 /**
- * Refuse an agent config whose `promptCaching`, `toolResultGuard`,
+ * Refuse an agent config whose `promptCaching`, `floatingCacheMarker`, `toolResultGuard`,
  * `toolWrapperProseGuard`, `primaryWaitsForAuxiliary`, `turnInputsPin`, `thinking.enabled`, `thinkingBinding.dropBlock`,
  * `thinkingBinding.binds` or `refusalHandling.autoRewind` holds anything but true or false
  * (assertBooleanSetting, where null counts as left out), or whose `thinking`, `thinkingBinding` or
@@ -232,6 +233,12 @@ export function assertAgentSwitches(config: AgentConfig): void {
     config.promptCaching,
     'true or leaving it out marks requests for prompt caching, and false leaves the markers off, for transports that refuse them',
   );
+  assertBooleanSetting(
+    `${agent} floatingCacheMarker`,
+    config.floatingCacheMarker,
+    'true asks membrane to float a cache marker onto each later round of a native tool loop, false asks it not to, ' +
+      'and leaving it out keeps membrane\'s default',
+  );
   if (holdsSettings(`${agent} thinking`, config.thinking, '{ enabled: true }')) {
     assertBooleanSetting(
       `${agent} thinking.enabled`,
@@ -244,7 +251,8 @@ export function assertAgentSwitches(config: AgentConfig): void {
     assertBooleanSetting(
       `${agent} refusalHandling.autoRewind`,
       config.refusalHandling.autoRewind,
-      'true redacts the turn that tripped a refusal and runs again, up to maxRewinds times, ' +
+      'true sets aside the newest turn the refused request carried, with its call or stored result ' +
+        'when that pair is found or proven, and runs again, up to maxRewinds times, ' +
         'and false or leaving it out doesn\'t',
     );
   }
@@ -407,6 +415,8 @@ export class Agent {
   readonly cacheTtl: NonNullable<AgentConfig['cacheTtl']>;
   /** Emit prompt-cache markers on requests (see AgentConfig.promptCaching). */
   readonly promptCaching: boolean;
+  /** Sent as the request's floatingCacheMarker when set (see AgentConfig.floatingCacheMarker). */
+  private readonly floatingCacheMarker: boolean | undefined;
   /** Prefill scaffold user message (see AgentConfig.prefillUserMessage). */
   readonly prefillUserMessage?: string;
   /** Provider-specific request parameters forwarded unchanged by Membrane. */
@@ -548,6 +558,7 @@ export class Agent {
     this.clock = resolveClockConfig(config.name, config.clock);
     this.cacheTtl = config.cacheTtl ?? '1h';
     this.promptCaching = config.promptCaching !== false;
+    this.floatingCacheMarker = config.floatingCacheMarker ?? undefined;
     this.pinsTurnInputs = config.turnInputsPin !== false;
     this.prefillUserMessage = config.prefillUserMessage;
     this.providerParams = config.providerParams;
@@ -780,6 +791,7 @@ export class Agent {
       sameRoundThinkTextPolicy: this.getEffectiveSameRoundThinkTextPolicy(),
       sameRoundThinkTextPolicySource: this.getSameRoundThinkTextPolicySource(),
       sendSilencing: this.getEffectiveSendSilencing(),
+      sameRoundSkipReplyTextPolicy: this.getEffectiveSameRoundSkipReplyTextPolicy(),
       transition: this.contextBudgetTargetTokens === undefined
         ? 'stable'
         : hot?.blocked
@@ -1056,6 +1068,11 @@ export class Agent {
     return this.runtimeSettingsOverrides.sendSilencing ?? this.configuredSendSilencing;
   }
 
+  /** What becomes of ordinary text in a round that calls skip_reply: the agent's own setting, else its config's (AgentConfig.sameRoundSkipReplyTextPolicy), else 'private'. */
+  getEffectiveSameRoundSkipReplyTextPolicy(): SameRoundSkipReplyTextPolicy {
+    return this.runtimeSettingsOverrides.sameRoundSkipReplyTextPolicy ?? this.sameRoundSkipReplyTextPolicy ?? 'private';
+  }
+
   getSameRoundThinkTextPolicySource(): SameRoundThinkTextPolicySource {
     if (this.runtimeSettingsOverrides.sameRoundThinkTextPolicy !== undefined) {
       return 'runtime_override';
@@ -1127,11 +1144,14 @@ export class Agent {
       this.runtimeSettingsOverrides.sameRoundThinkTextPolicy = patch.sameRoundThinkTextPolicy;
     }
     if (patch.sendSilencing !== undefined) this.runtimeSettingsOverrides.sendSilencing = patch.sendSilencing;
+    if (patch.sameRoundSkipReplyTextPolicy !== undefined) {
+      this.runtimeSettingsOverrides.sameRoundSkipReplyTextPolicy = patch.sameRoundSkipReplyTextPolicy;
+    }
     return this.getRuntimeSettings();
   }
 
   resetRuntimeSettings(keys?: Array<keyof AgentRuntimeSettingsPatch>): AgentRuntimeSettingsSnapshot {
-    const reset = new Set(keys ?? ['contextBudgetTokens', 'tailTokens', 'transitionPaceTokens', 'sameRoundThinkTextPolicy', 'sendSilencing']);
+    const reset = new Set(keys ?? ['contextBudgetTokens', 'tailTokens', 'transitionPaceTokens', 'sameRoundThinkTextPolicy', 'sendSilencing', 'sameRoundSkipReplyTextPolicy']);
     let nextContextBudget = this.contextBudgetTokens;
     let nextContextTarget = this.contextBudgetTargetTokens;
     // A reset to a recipe budget below the live one arms a descent to it.
@@ -1183,6 +1203,7 @@ export class Agent {
       delete this.runtimeSettingsOverrides.sameRoundThinkTextPolicy;
     }
     if (reset.has('sendSilencing')) delete this.runtimeSettingsOverrides.sendSilencing;
+    if (reset.has('sameRoundSkipReplyTextPolicy')) delete this.runtimeSettingsOverrides.sameRoundSkipReplyTextPolicy;
     return this.getRuntimeSettings();
   }
 
@@ -1271,6 +1292,11 @@ export class Agent {
     }
     if (patch.sendSilencing !== undefined && typeof patch.sendSilencing !== 'boolean') {
       throw new Error('sendSilencing must be true or false');
+    }
+    if (patch.sameRoundSkipReplyTextPolicy !== undefined &&
+        patch.sameRoundSkipReplyTextPolicy !== 'private' &&
+        patch.sameRoundSkipReplyTextPolicy !== 'ask') {
+      throw new Error("sameRoundSkipReplyTextPolicy must be 'private' or 'ask'");
     }
   }
 
@@ -2371,14 +2397,14 @@ export class Agent {
 
   /**
    * The request fields that come from this agent's own settings: its model
-   * config, thinking binding, prompt caching and cache TTL, prefill message,
+   * config, thinking binding, prompt caching settings, prefill message,
    * provider parameters and participant name. Every request the agent sends
    * takes them from here, a framework turn's (assembleActivationRequest) and
    * the direct API's (runInferenceWithInjections), so a setting reaches both
    * or neither.
    */
   private requestSettings(): Pick<NormalizedRequest,
-    'config' | 'promptCaching' | 'cacheTtl' | 'prefillUserMessage' | 'providerParams' | 'assistantParticipant'> {
+    'config' | 'promptCaching' | 'cacheTtl' | 'floatingCacheMarker' | 'prefillUserMessage' | 'providerParams' | 'assistantParticipant'> {
     const thinking = this.requestThinking();
     return {
       config: {
@@ -2389,6 +2415,7 @@ export class Agent {
       },
       promptCaching: this.promptCaching,
       cacheTtl: this.cacheTtl,
+      ...(this.floatingCacheMarker !== undefined && { floatingCacheMarker: this.floatingCacheMarker }),
       ...(this.prefillUserMessage && { prefillUserMessage: this.prefillUserMessage }),
       ...(this.providerParams && { providerParams: this.providerParams }),
       assistantParticipant: this.presentAs,

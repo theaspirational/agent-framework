@@ -163,7 +163,7 @@ export type TraceEvent =
        * The reason the agent's `[inference-failed]` note may give, before the
        * note's own 600-character cut, and bounded as `error` is. Present only
        * when the failure's message holds no provider's text: a progress
-       * bound's cut, a stream's abort, or context-manager's refusal of a
+       * bound's cut, a stream's abort or silent close, or context-manager's refusal of a
        * compile. Absent otherwise, and a note then gives no reason.
        */
       shownReason?: string;
@@ -211,7 +211,10 @@ export type TraceEvent =
        *  release starts a new hold; its `context-refusal` alert and the note
        *  count from the wait's first hold. */
       since: number;
-      /** Requests the hold holds as it starts: the refused start's own. */
+      /** Requests the hold holds as it starts: the refused start's own, and,
+       *  when that start merged one released turn with other wakes, those
+       *  wakes, which the hold takes back. A wake that a
+       *  quiesce lets through isn't counted, as in `gatedRequests`. */
       heldRequests: number;
     })
   | (TraceEventBase & {
@@ -762,12 +765,14 @@ export type TraceEvent =
       rules: number;
       wake: boolean;
     })
-  /** The agent answered an offer: rules accepted (the names written), or declined. */
+  /** The agent answered an offer: rules accepted (the names written), or
+   *  declined. `unasked`: no offer was made, for a server the store already
+   *  had when onboarding first started on it. */
   | (TraceEventBase & {
       type: 'gate:onboarding-decided';
       serverId: string;
       digest: string;
-      state: 'accepted' | 'declined';
+      state: 'accepted' | 'declined' | 'unasked';
       rules: string[];
     })
 
@@ -1624,6 +1629,8 @@ export type TraceEvent =
       type: 'prose:drafts-dismissed';
       agentName: string;
       draftIds: string[];
+      /** Set aside at a turn's end, having been left alone all through it, rather than by the resident's own dismissal. */
+      auto?: true;
     });
 
 /** Why rows left an agent's window (`presentation:retracted`). */

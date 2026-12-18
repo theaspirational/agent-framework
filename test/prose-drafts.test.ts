@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { JsStore } from '@animalabs/chronicle';
 import { MembraneError, type ContentBlock, type NormalizedRequest, type NormalizedResponse, type StreamEvent, type YieldingStream } from '@animalabs/membrane';
 import { AgentFramework } from '../src/index.js';
-import type { Module } from '../src/index.js';
+import type { Module, ModuleContext, ToolCall, ToolDefinition, ToolResult } from '../src/index.js';
 import { ProseDraftStore, draftState, PROSE_DRAFT_RECORD_TYPE } from '../src/prose-drafts.js';
 import { destinationKey } from '../src/mcpl/channel-registry.js';
 import { CapabilityGrant } from '../src/mcpl/capability-grant.js';
@@ -287,6 +287,8 @@ function breakAfterToolRound(
     atCompletion?: boolean;
     stopEnds?: 'aborted' | 'error' | 'silent' | 'throw';
     stream?: number;
+    /** The tool round of the stream that the break comes after (1 when unset); the rounds before it run as usual. */
+    round?: number;
     failure?: () => Error;
     beforeFailure?: () => void | Promise<void>;
   } = {},
@@ -299,8 +301,14 @@ function breakAfterToolRound(
     let resultsGiven = false;
     let cancelled = false;
     let wake: (() => void) | undefined;
+    let rounds = 0;
+    const breaking = () => rounds >= (opts.round ?? 1);
     return {
-      provideToolResults: () => { resultsGiven = true; wake?.(); },
+      provideToolResults: (...args: Parameters<YieldingStream['provideToolResults']>) => {
+        if (!breaking()) return inner.provideToolResults(...args);
+        resultsGiven = true;
+        wake?.();
+      },
       cancel: () => { cancelled = true; wake?.(); },
       get isWaitingForTools() { return !resultsGiven && inner.isWaitingForTools; },
       get pendingToolCallIds() { return resultsGiven ? [] : inner.pendingToolCallIds; },
@@ -315,6 +323,8 @@ function breakAfterToolRound(
           if (opts.atCompletion && event.type === 'complete') { await opts.beforeFailure?.(); yield failure(); return; }
           yield event;
           if (event.type !== 'tool-calls') continue;
+          rounds++;
+          if (!breaking()) continue;
           while (!resultsGiven && !cancelled) await new Promise<void>((resolve) => { wake = resolve; });
           if (how === 'error' && !cancelled) { await opts.beforeFailure?.(); yield failure(); return; }
           if (how === 'throw' && !cancelled) {
@@ -369,13 +379,60 @@ function failWhileToolsRun(membrane: MockMembrane, atRound = 1): void {
   };
 }
 
-/**
- * The next stream yields its round's tool-calls and then completes at once,
- * its calls unanswered: a stream that ends while the framework still waits
- * for tools.
- */
-function completeWhileWaiting(membrane: MockMembrane, response: NormalizedResponse): void {
+function failAfterRounds(
+  membrane: MockMembrane,
+  atRound: number,
+  opts: { afterRound?: (round: number) => void | Promise<void> } = {},
+): void {
   const streamYielding = membrane.streamYielding.bind(membrane);
+  let opened = 0;
+  (membrane as unknown as { streamYielding: (r: NormalizedRequest, o?: unknown) => YieldingStream }).streamYielding = (request, options) => {
+    const inner = streamYielding(request, options);
+    if (++opened !== 1) return inner;
+    let rounds = 0;
+    let given = 0;
+    let cancelled = false;
+    let wake: (() => void) | undefined;
+    return {
+      provideToolResults: (...args: Parameters<YieldingStream['provideToolResults']>) => {
+        given++;
+        if (given < atRound) inner.provideToolResults(...args);
+        wake?.();
+      },
+      cancel: () => { cancelled = true; inner.cancel(); wake?.(); },
+      get isWaitingForTools() { return given < rounds && inner.isWaitingForTools; },
+      get pendingToolCallIds() { return given < rounds ? inner.pendingToolCallIds : []; },
+      get toolDepth() { return inner.toolDepth; },
+      async *[Symbol.asyncIterator]() {
+        for await (const event of inner) {
+          yield event;
+          if (event.type !== 'tool-calls') continue;
+          const round = ++rounds;
+          while (given < round && !cancelled) await new Promise<void>((resolve) => { wake = resolve; });
+          if (cancelled) return;
+          await opts.afterRound?.(round);
+          if (round < atRound) continue;
+          yield {
+            type: 'error',
+            error: new MembraneError({ type: 'server', retryable: false, message: 'the provider failed', rawError: { status: 500 } }),
+          } as unknown as StreamEvent;
+          return;
+        }
+      },
+    } as YieldingStream;
+  };
+}
+
+/**
+ * The next stream yields its round's tool-calls (its `atRound`th round's, the
+ * first by default) and then completes at once (or once `ready` holds;
+ * `missed` says it never did, and stays true where the stream never reached
+ * that round), its calls unanswered: a stream that ends while the framework
+ * still waits for tools.
+ */
+function completeWhileWaiting(membrane: MockMembrane, response: NormalizedResponse, ready?: () => boolean, atRound = 1): { missed: boolean } {
+  const streamYielding = membrane.streamYielding.bind(membrane);
+  const gate = { missed: ready !== undefined };
   let used = false;
   (membrane as unknown as { streamYielding: (r: NormalizedRequest, o?: unknown) => YieldingStream }).streamYielding = (request, options) => {
     const inner = streamYielding(request, options);
@@ -388,9 +445,20 @@ function completeWhileWaiting(membrane: MockMembrane, response: NormalizedRespon
       get pendingToolCallIds() { return inner.pendingToolCallIds; },
       get toolDepth() { return inner.toolDepth; },
       async *[Symbol.asyncIterator]() {
+        let rounds = 0;
         for await (const event of inner) {
           yield event;
-          if (event.type === 'tool-calls') {
+          if (event.type === 'tool-calls' && ++rounds === atRound) {
+            // `ready`: complete only once it holds, as when a script's call
+            // has reached the host, so the case shows what it says it does.
+            // A gate that never opens is the case's failure, not the stream's:
+            // the turn still completes, and the case asserts !gate.missed.
+            const started = Date.now();
+            while (ready && !ready()) {
+              if (Date.now() - started > 10_000) break;
+              await new Promise((r) => setTimeout(r, 10));
+            }
+            if (ready?.()) gate.missed = false;
             yield { type: 'complete', response } as StreamEvent;
             return;
           }
@@ -398,6 +466,7 @@ function completeWhileWaiting(membrane: MockMembrane, response: NormalizedRespon
       },
     } as YieldingStream;
   };
+  return gate;
 }
 
 /** The second stream the membrane opens, such as a guard retry's, answers with this response. */
@@ -411,7 +480,7 @@ function onSecondStream(membrane: MockMembrane, response: NormalizedResponse): v
 }
 
 async function harness(opts: {
-  agents?: Array<{ name: string; /** AgentConfig.sendSilencing; on unless a test says false, since most of these read the hold. */ sendSilencing?: boolean; proseRouting?: 'locus' | 'explicit' | 'hybrid' | 'disabled'; sameRoundThinkTextPolicy?: 'public' | 'private'; sameRoundSkipReplyTextPolicy?: 'private' | 'ask'; autoContinue?: boolean; toolResultGuard?: boolean; maxStreamTokens?: number }>;
+  agents?: Array<{ name: string; /** AgentConfig.sendSilencing; on unless a test says false, since most of these read the hold. */ sendSilencing?: boolean; proseRouting?: 'locus' | 'explicit' | 'hybrid' | 'locked' | 'disabled'; /** AgentConfig.proseLock, for locked routing. */ proseLock?: string; sameRoundThinkTextPolicy?: 'public' | 'private'; sameRoundSkipReplyTextPolicy?: 'private' | 'ask'; autoContinue?: boolean; toolResultGuard?: boolean; maxStreamTokens?: number }>;
   gate?: boolean;
   xml?: boolean;
   roundPreamble?: boolean;
@@ -446,6 +515,7 @@ async function harness(opts: {
   const agents = (opts.agents ?? [{ name: 'scout' }]).map((a) => ({
     name: a.name, model: 'test-model', systemPrompt: `You are ${a.name}.`, sendSilencing: a.sendSilencing ?? true,
     ...(a.proseRouting ? { proseRouting: a.proseRouting } : {}),
+    ...(a.proseLock ? { proseLock: a.proseLock } : {}),
     ...(a.sameRoundThinkTextPolicy ? { sameRoundThinkTextPolicy: a.sameRoundThinkTextPolicy } : {}),
     ...(a.sameRoundSkipReplyTextPolicy ? { sameRoundSkipReplyTextPolicy: a.sameRoundSkipReplyTextPolicy } : {}),
     ...(a.autoContinue ? { autoContinue: a.autoContinue } : {}),
@@ -542,6 +612,10 @@ async function harness(opts: {
       await framework.runUntilIdle();
     },
     drafts: (agent = 'scout') => (framework as unknown as { proseDrafts: ProseDraftStore }).proseDrafts.open(agent),
+    /** Every draft the store keeps, whatever became of it, newest first: a
+     *  held draft left alone for a whole turn is set aside, and is open no more. */
+    kept: (agent = 'scout') => [...((framework as unknown as { proseDrafts: { drafts: Map<string, Map<string, ReturnType<ProseDraftStore['open']>[number]>> } })
+      .proseDrafts.drafts.get(agent)?.values() ?? [])].reverse(),
     store: () => (framework as unknown as { proseDrafts: ProseDraftStore }).proseDrafts,
     texts: (agent = 'scout') => framework.getAgent(agent)!.getContextManager().getAllMessages()
       .flatMap((m) => m.content).filter((b) => b.type === 'text').map((b) => (b as { text: string }).text),
@@ -614,7 +688,7 @@ describe('held prose drafts, end to end', () => {
         .flatMap((o) => o?.injectedMessages ?? []).map((m) => JSON.stringify(m.content));
       assert.ok(injected.some((t) => t.includes(ids[0]!)), 'the resident heard about the first draft mid-turn');
       const receipt = h.texts().find((t) => t.startsWith('[delivered]'))!;
-      assert.equal(receipt, `[delivered] nothing — 3 plain-speech segment(s) held as drafts ${ids.join(', ')} (not sent — drafts can resend them unchanged, or dismiss them)`);
+      assert.equal(receipt, `[delivered] nothing — 3 plain-speech segment(s) held as drafts ${ids.join(', ')} (not sent — drafts can resend them unchanged; left alone for a whole turn, they are set aside when that turn ends)`);
 
       // A publish into a channel is noted on the agent with what it had read
       // when it made the call (a wake for a message there that it read first
@@ -688,7 +762,7 @@ describe('held prose drafts, end to end', () => {
       assert.ok(!h.texts().some((t) => t.startsWith('[drafts]')), 'no mid-turn notice: a stream that doesn\'t say is taken as one that carries no injections');
       assert.equal(
         h.texts().find((t) => t.startsWith('[delivered]')),
-        `[delivered] nothing — 3 plain-speech segment(s) held as drafts ${held.map((d) => d.id).join(', ')} (not sent — drafts can resend them unchanged, or dismiss them)`,
+        `[delivered] nothing — 3 plain-speech segment(s) held as drafts ${held.map((d) => d.id).join(', ')} (not sent — drafts can resend them unchanged; left alone for a whole turn, they are set aside when that turn ends)`,
       );
     } finally {
       await h.close();
@@ -773,7 +847,7 @@ describe('held prose drafts, end to end', () => {
       const held = h.drafts();
       assert.deepEqual(held.map((d) => d.text), ['Beside the send.'], "only the send's own round is held");
       assert.equal(h.texts().find((t) => t.startsWith('[delivered]')),
-        `[delivered] nothing — 1 plain-speech segment(s) held as draft ${held[0]!.id} (not sent — drafts can resend them unchanged, or dismiss them) · 2 plain-speech segment(s) kept private (skip_reply, a drafts call or a private think)`,
+        `[delivered] nothing — 1 plain-speech segment(s) held as draft ${held[0]!.id} (not sent — drafts can resend them unchanged; left alone for a whole turn, they are set aside when that turn ends) · 2 plain-speech segment(s) kept private (skip_reply, a drafts call or a private think)`,
         'the refused round and the round after it stay private');
     } finally {
       await h.close();
@@ -1641,9 +1715,10 @@ describe('held prose drafts, end to end', () => {
         createMockResponse([]),
       ]);
       assert.deepEqual(h.publishes(), []);
-      assert.deepEqual(h.drafts().map((d) => [d.text, d.reason]), [['Checking my drafts.', 'no-destination'], ['lost words', 'bounced']],
+      // (Kept, not open: the bounce's own wake is a whole turn that leaves the line alone, and so sets it aside.)
+      assert.deepEqual(h.kept().map((d) => [d.text, d.reason]), [['Checking my drafts.', 'no-destination'], ['lost words', 'bounced']],
         'the refused target still bounces; the line after it is held as no-destination');
-      assert.ok(!h.texts().some((t) => !t.startsWith('[delivered]') && t.includes(h.drafts()[0]!.id)), 'no notice names the line before the turn ends');
+      assert.ok(!h.texts().some((t) => !t.startsWith('[delivered]') && t.includes(h.kept()[0]!.id)), 'no notice names the line before the turn ends');
     } finally {
       await h.close();
     }
@@ -1678,7 +1753,7 @@ describe('held prose drafts, end to end', () => {
         createMockResponse([]),
       ]);
       await h.until(() => h.membrane.calls.length >= before + 2, "its ' !' starts a continuation turn: the model is asked again");
-      assert.deepEqual(h.drafts().map((d) => d.text), ['Kept words.'], 'its words are held');
+      assert.deepEqual(h.kept().map((d) => d.text), ['Kept words.'], 'its words are held');
     } finally {
       await h.close();
     }
@@ -1884,12 +1959,13 @@ describe('held prose drafts, end to end', () => {
   it('a dismissal in the same round as its draft\'s resend is refused until that result is in: it can\'t call back words on their way', async () => {
     const h = await harness();
     try {
-      await h.turn([
-        createMockResponse([text('words that land'), explicitSend('s1'), text('words in doubt'), call('l1', 'channel_list', {})], 'tool_use'),
-        createMockResponse([]),
-      ]);
-      const sure = h.drafts().find((d) => d.text === 'words that land')!;
-      const unsure = h.drafts().find((d) => d.text === 'words in doubt')!;
+      // Each draft is held in the turn before the one that races it: a held
+      // draft left alone for a whole turn is set aside at that turn's end.
+      const hold = async (words: string, id: string) => {
+        await h.turn([createMockResponse([text(words), explicitSend(id)], 'tool_use'), createMockResponse([])]);
+        return h.drafts().find((d) => d.text === words)!;
+      };
+      const sure = await hold('words that land', 's1');
       // The resend is dispatched first, so its attempt is out when the dismissal runs.
       const raced = (id: string) => [
         drafts(`r-${id}`, { action: 'resend', draftIds: [id], destination: ROOM }),
@@ -1904,6 +1980,7 @@ describe('held prose drafts, end to end', () => {
       assert.match(dismissal!, waits(sure.id), 'no "dismissed" reply over words that went out');
       assert.equal(draftState(h.store().get('scout', sure.id)!), 'delivered');
 
+      const unsure = await hold('words in doubt', 's2');
       h.command({ op: 'publish-mode', mode: 'no-receipt' });
       await h.turn([createMockResponse(raced(unsure.id), 'tool_use'), createMockResponse([])]);
       [resent, dismissal] = h.toolResults();
@@ -1929,6 +2006,8 @@ describe('held prose drafts, end to end', () => {
         createMockResponse([]),
       ]);
       const [draft] = h.drafts();
+      // One turn, the one after the draft was held: a held draft left alone
+      // for a whole turn is set aside at its end.
       await h.turn([
         createMockResponse([
           // A caller whose provider presents every property as required, filling
@@ -1939,19 +2018,7 @@ describe('held prose drafts, end to end', () => {
           drafts('c', { action: 'list', offset: ' 0 ' }),
           drafts('d', { action: 'list', offset: ' ' }),
         ], 'tool_use'),
-        createMockResponse([]),
-      ]);
-      const [listed, oneEmpty, read, padded, blank] = h.toolResults();
-      // The call a review named: one empty field, the rest null.
-      assert.match(oneEmpty!, /^1 open draft, newest first:/);
-      assert.ok(oneEmpty!.includes(draft!.id), oneEmpty);
-      assert.equal(listed, oneEmpty, 'every unused field empty lists the same');
-      assert.match(read!, /words/);
-      assert.equal(padded, listed, 'a padded offset reads as its digits');
-      assert.match(blank!, /offset must be a whole number of drafts to skip/, 'whitespace alone is a value, and not a number');
-
-      // A value in use is still checked, by the guards the rule now feeds.
-      await h.turn([
+        // A value in use is still checked, by the guards the rule now feeds.
         createMockResponse([
           drafts('f', { action: 'read', draftIds: '' }),
           drafts('g', { action: 'list', destination: '#elsewhere' }),
@@ -1964,9 +2031,27 @@ describe('held prose drafts, end to end', () => {
           // false is "don't confirm", what list already does: it lists.
           drafts('l', { action: 'list', confirmDuplicate: false }),
         ], 'tool_use'),
+        // resend: an empty destination is unused (and this resident has no home to
+        // fall back to), and an empty confirmDuplicate is unused, so the send goes.
+        createMockResponse([
+          drafts('r1', { action: 'resend', draftIds: [draft!.id], destination: '', confirmDuplicate: '' }),
+          drafts('r2', { action: 'resend', draftIds: [draft!.id], destination: ROOM, confirmDuplicate: '' }),
+        ], 'tool_use'),
         createMockResponse([]),
       ]);
-      const [noIds, destUsed, confirmUsed, offsetUsed, pastOne, negative, unsafe, confirmFalse] = h.toolResults();
+      const [
+        listed, oneEmpty, read, padded, blank,
+        noIds, destUsed, confirmUsed, offsetUsed, pastOne, negative, unsafe, confirmFalse,
+        noDest, resent,
+      ] = h.toolResults();
+      // The call a review named: one empty field, the rest null.
+      assert.match(oneEmpty!, /^1 open draft, newest first:/);
+      assert.ok(oneEmpty!.includes(draft!.id), oneEmpty);
+      assert.equal(listed, oneEmpty, 'every unused field empty lists the same');
+      assert.match(read!, /words/);
+      assert.equal(padded, listed, 'a padded offset reads as its digits');
+      assert.match(blank!, /offset must be a whole number of drafts to skip/, 'whitespace alone is a value, and not a number');
+
       assert.match(noIds!, /action "read" needs draftIds/);
       assert.match(destUsed!, /destination is not used by action "list"/);
       assert.match(confirmUsed!, /confirmDuplicate is not used by action "list"/);
@@ -1976,16 +2061,6 @@ describe('held prose drafts, end to end', () => {
       assert.match(unsafe!, /offset must be a whole number of drafts to skip/);
       assert.equal(confirmFalse, listed, 'confirmDuplicate: false lists, as an omitted one does');
 
-      // resend: an empty destination is unused (and this resident has no home to
-      // fall back to), and an empty confirmDuplicate is unused, so the send goes.
-      await h.turn([
-        createMockResponse([
-          drafts('r1', { action: 'resend', draftIds: [draft!.id], destination: '', confirmDuplicate: '' }),
-          drafts('r2', { action: 'resend', draftIds: [draft!.id], destination: ROOM, confirmDuplicate: '' }),
-        ], 'tool_use'),
-        createMockResponse([]),
-      ]);
-      const [noDest, resent] = h.toolResults();
       assert.match(noDest!, /resend needs a destination/);
       assert.match(resent!, new RegExp(`${draft!.id}: delivered to`));
       assert.deepEqual(h.publishes().map((p) => p.text), ['an explicit note', 'words']);
@@ -2209,6 +2284,173 @@ describe('draft notices and turn-end settlement', () => {
   });
 });
 
+describe('a held draft left alone for a whole turn is set aside', () => {
+  const heldBack = [createMockResponse([text('words a send held back'), explicitSend('s1')], 'tool_use'), createMockResponse([])];
+  const stateOf = (h: Awaited<ReturnType<typeof harness>>, id: string) => draftState(h.store().get('scout', id)!);
+  const setAsides = (h: Awaited<ReturnType<typeof harness>>): Array<{ draftIds: string[]; auto?: true }> => {
+    const seen: Array<{ draftIds: string[]; auto?: true }> = [];
+    h.framework.onTrace((ev) => { if (ev.type === 'prose:drafts-dismissed') seen.push({ draftIds: ev.draftIds, ...(ev.auto ? { auto: true as const } : {}) }); });
+    return seen;
+  };
+
+  it("the turn that holds it leaves it open and says so; the next turn's end sets it aside, with no row of its own", async () => {
+    const h = await harness();
+    try {
+      const traced = setAsides(h);
+      await h.turn(heldBack);
+      const [draft] = h.drafts();
+      assert.equal(draft?.text, 'words a send held back', 'open at the end of its own turn');
+      const notice = h.texts().find((t) => t.startsWith('[drafts]'))!;
+      assert.ok(notice.endsWith(
+        `drafts(action: "resend", draftIds: ["${draft!.id}"], destination: "#room") delivers it unchanged; ` +
+        'left alone for a whole turn, it is set aside when that turn ends.'), notice);
+      assert.ok(!notice.includes('dismiss'), 'the notice asks for no call');
+
+      const rows = h.messages().length;
+      await h.turn([createMockResponse([text('about something else')])]);
+      assert.equal(stateOf(h, draft!.id), 'dismissed');
+      assert.deepEqual(h.drafts(), [], 'nothing is left open');
+      assert.deepEqual(traced, [{ draftIds: [draft!.id], auto: true }]);
+      assert.ok(!h.messages().slice(rows).some((m) => JSON.stringify(m.content).includes(draft!.id)), 'nothing tells the resident again');
+
+      // As after its own dismissal: the words stay readable, and are not resent.
+      await h.turn([
+        createMockResponse([drafts('r1', { action: 'read', draftIds: [draft!.id] }), drafts('r2', { action: 'resend', draftIds: [draft!.id], destination: ROOM })], 'tool_use'),
+        createMockResponse([]),
+      ]);
+      const [read, resend] = h.toolResults();
+      assert.ok(read!.startsWith(`${draft!.id} — dismissed;`) && read!.endsWith('words a send held back'), read);
+      assert.equal(resend, `${draft!.id} was dismissed, so it can't be resent. Nothing was sent.`);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("closing words, named only by their turn's receipt, are open through the next turn and resend in it", async () => {
+    const h = await harness();
+    try {
+      await h.turn([createMockResponse([explicitSend('s1')], 'tool_use'), createMockResponse([text('closing words')])]);
+      const [draft] = h.drafts();
+      assert.ok(h.texts().some((t) => t.startsWith('[delivered]') && t.includes(draft!.id)), 'premise: the receipt names it');
+      await h.turn([createMockResponse([drafts('r1', { action: 'resend', draftIds: [draft!.id], destination: ROOM })], 'tool_use'), createMockResponse([])]);
+      assert.equal(stateOf(h, draft!.id), 'delivered');
+      assert.deepEqual(h.publishes().map((p) => p.text), ['an explicit note', 'closing words']);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("closing words left alone through the next turn are set aside: their turn's receipt is the notice that names them", async () => {
+    const h = await harness();
+    try {
+      await h.turn([createMockResponse([explicitSend('s1')], 'tool_use'), createMockResponse([text('closing words')])]);
+      const [draft] = h.drafts();
+      assert.ok(!h.texts().some((t) => t.startsWith('[drafts]')), 'premise: no mid-turn notice named it');
+      await h.turn([createMockResponse([text('about something else')])]);
+      assert.equal(stateOf(h, draft!.id), 'dismissed');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('naming a draft in a drafts call is something done with it: a resend refused before any attempt, or a read, keeps it through that turn', async () => {
+    const h = await harness();
+    try {
+      await h.turn(heldBack);
+      const [draft] = h.drafts();
+      await h.turn([createMockResponse([drafts('r1', { action: 'resend', draftIds: [draft!.id], destination: '#nowhere' })], 'tool_use'), createMockResponse([])]);
+      assert.deepEqual(h.store().get('scout', draft!.id)!.attempts, [], `premise: the resend was refused before an attempt was journaled: ${h.toolResults()[0]}`);
+      assert.equal(stateOf(h, draft!.id), 'held', 'the turn that tried to send it does not set it aside');
+      await h.turn([createMockResponse([drafts('r2', { action: 'read', draftIds: [draft!.id] })], 'tool_use'), createMockResponse([])]);
+      assert.equal(stateOf(h, draft!.id), 'held', 'nor does one that read it');
+      await h.turn([createMockResponse([drafts('r3', { action: 'read', draftIds: [draft!.id, 'd-nosuch1'] })], 'tool_use'), createMockResponse([])]);
+      assert.match(h.toolResults()[0]!, /No draft of yours with id d-nosuch1/, 'premise: the whole call was refused');
+      assert.equal(stateOf(h, draft!.id), 'held', 'nor one whose call was refused whole for another id');
+      await h.turn([createMockResponse([drafts('l1', { action: 'list' })], 'tool_use'), createMockResponse([])]);
+      assert.equal(stateOf(h, draft!.id), 'dismissed', 'a listing names no draft');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a turn a tool ends sets it aside too', async () => {
+    const h = await harness();
+    try {
+      await h.turn(heldBack);
+      const [draft] = h.drafts();
+      let toolEnded = 0;
+      h.framework.onTrace((ev) => { if (ev.type === 'inference:turn_ended') toolEnded++; });
+      const streams = h.membrane.calls.length;
+      await h.turn([createMockResponse([call('k1', 'skip_reply', {})], 'tool_use')]);
+      assert.equal(toolEnded, 1, 'premise: the skip_reply ended the turn');
+      assert.equal(h.membrane.calls.length, streams + 1, 'premise: no further response was asked for');
+      assert.equal(stateOf(h, draft!.id), 'dismissed');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a turn that is refused, cut off, or fails, and a silent one, set nothing aside: the resident may not have read the notice', async () => {
+    const h = await harness({ retries: 0 });
+    try {
+      await h.turn(heldBack);
+      const [draft] = h.drafts();
+      const refusal = { ...createMockResponse([text('discarded')], 'refusal'), raw: { request: {}, response: { stop_details: { category: 'test' } } } } as NormalizedResponse;
+      await h.turn([refusal]);
+      assert.equal(stateOf(h, draft!.id), 'held', 'a refused turn leaves it open');
+      await h.turn([createMockResponse([text('cut off mid-')], 'max_tokens')]);
+      assert.equal(stateOf(h, draft!.id), 'held', 'a turn cut off at the output limit leaves it open');
+      failWhileToolsRun(h.membrane);
+      await h.turn([createMockResponse([call('l1', 'channel_list', {})], 'tool_use')]);
+      assert.equal(stateOf(h, draft!.id), 'held', 'a failed turn leaves it open');
+      await h.turn([createMockResponse([])], 'scout', 'silent');
+      assert.equal(stateOf(h, draft!.id), 'held', 'a silent turn leaves it open');
+      await h.turn([createMockResponse([])]);
+      assert.equal(stateOf(h, draft!.id), 'dismissed', 'the next turn that ends as its own does not');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a resend that fails counts as something done with it: the draft is open through the turn after', async () => {
+    const h = await harness();
+    try {
+      await h.turn(heldBack);
+      const [draft] = h.drafts();
+      h.command({ op: 'publish-mode', mode: 'not-delivered' });
+      await h.turn([createMockResponse([drafts('r1', { action: 'resend', draftIds: [draft!.id], destination: ROOM })], 'tool_use'), createMockResponse([])]);
+      assert.deepEqual(h.store().get('scout', draft!.id)!.attempts.map((a) => a.outcome?.status), ['failed'], 'premise: the attempt was made, and failed');
+      assert.equal(stateOf(h, draft!.id), 'held', 'a failed resend leaves it held, and its turn does not set it aside');
+      h.command({ op: 'publish-mode', mode: 'delivered' });
+      await h.turn([createMockResponse([drafts('r2', { action: 'resend', draftIds: [draft!.id], destination: ROOM })], 'tool_use'), createMockResponse([])]);
+      assert.equal(stateOf(h, draft!.id), 'delivered', 'so the next turn can still send it');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a bounce, and a draft that may already have been posted, stay open however long they are left', async () => {
+    const h = await harness({ agents: [{ name: 'scout', proseRouting: 'hybrid' }] });
+    try {
+      await h.turn([createMockResponse([text('>>>#nowhere lost words')])]);
+      const [bounce] = h.drafts();
+      assert.equal(bounce?.reason, 'bounced');
+      // Held by a send, then resent with no receipt: it may have been posted.
+      await h.turn(heldBack);
+      const doubted = h.drafts().find((d) => d.reason === 'explicit-send')!;
+      h.command({ op: 'publish-mode', mode: 'no-receipt' });
+      await h.turn([createMockResponse([drafts('r1', { action: 'resend', draftIds: [doubted.id], destination: ROOM })], 'tool_use'), createMockResponse([])]);
+      assert.equal(stateOf(h, doubted.id), 'unconfirmed');
+      await h.turn([createMockResponse([])]);
+      await h.turn([createMockResponse([])]);
+      assert.equal(stateOf(h, bounce!.id), 'held', 'the bounce is still open');
+      assert.equal(stateOf(h, doubted.id), 'unconfirmed', 'and so is the one in doubt');
+    } finally {
+      await h.close();
+    }
+  });
+});
+
 describe('a draft whose notice an undo takes out of the window', () => {
   type Harness = Awaited<ReturnType<typeof harness>>;
   const undo = async (h: Harness): Promise<void> => {
@@ -2236,9 +2478,9 @@ describe('a draft whose notice an undo takes out of the window', () => {
       assert.ok(!windowNames(h, draft!.id), 'the undo took the receipt out of the window');
       await h.turn([createMockResponse([])]);
       assert.equal(catchUpsNaming(h, draft!.id).length, 1, 'the next start names it');
+      assert.ok(h.drafts().some((d) => d.id === draft!.id), 'it is still open: the turn that names it again is not one that left it alone');
       await h.turn([createMockResponse([])]);
       assert.equal(catchUpsNaming(h, draft!.id).length, 1, 'a later start does not name it again');
-      assert.ok(h.drafts().some((d) => d.id === draft!.id), 'it is still open');
     } finally {
       await h.close();
     }
@@ -2925,12 +3167,12 @@ describe('held drafts: exact runs, hybrid envelopes beside a send, and turn-end 
       assert.match(h.texts().find((t) => t.startsWith('[delivered]'))!, / · 3 plain-speech segment\(s\) kept private \(skip_reply, a drafts call or a private think\)$/);
 
       // A live `>>>skip_reply` in an earlier round binds a later silenced one.
-      const before = h.drafts().length;
+      const before = h.kept().length;
       await h.turn(rounds(
         [text('>>>skip_reply thinking aloud'), call('l4', 'channel_list', {})],
         [text('still thinking'), explicitSend('s2')],
       ));
-      assert.equal(h.drafts().length, before, 'nothing private was drafted');
+      assert.equal(h.kept().length, before, 'nothing private was drafted');
       // "still thinking" is the one kept private (live routing does not count
       // the `>>>skip_reply` envelope itself).
       assert.equal(h.texts().filter((t) => t.startsWith('[delivered]')).at(-1), '[delivered] nothing — 1 plain-speech segment(s) kept private (skip_reply, a drafts call or a private think)');
@@ -2950,9 +3192,9 @@ describe('held drafts: exact runs, hybrid envelopes beside a send, and turn-end 
       const copy = h.drafts().find((d) => d.text.endsWith('a postscript'))!;
       assert.deepEqual([copy.text, copy.note, copy.reason, copy.inheritedRisk], ['lost words and a postscript', `written for >>>${ROOM}`, 'explicit-send', undefined]);
 
-      const count = h.drafts().length;
+      const count = h.kept().length;
       await h.turn(rounds([text(`>>>${ROOM} {{unsent}}`), explicitSend('s2')]));
-      assert.equal(h.drafts().length, count, 'a bare {{unsent}} mints no copy');
+      assert.equal(h.kept().length, count, 'a bare {{unsent}} mints no copy');
       assert.equal(h.texts().filter((t) => t.startsWith('[delivered]')).at(-1),
         `[delivered] nothing — 1 plain-speech segment(s) held as draft ${bounce!.id} (not sent — drafts can resend them unchanged, or dismiss them)`);
 
@@ -3003,7 +3245,7 @@ describe('held drafts: exact runs, hybrid envelopes beside a send, and turn-end 
       assert.deepEqual(h.publishes().map((p) => p.text), ['an explicit note', 'resend me']);
       assert.equal(h.texts().find((t) => t.startsWith('[delivered]')),
         `[delivered] plain speech → #room (Guild One) (${ROOM}) (draft ${ids[0]}, by your resend) · ` +
-        `1 plain-speech segment(s) held as draft ${ids[2]} (not sent — drafts can resend them unchanged, or dismiss them) · ` +
+        `1 plain-speech segment(s) held as draft ${ids[2]} (not sent — drafts can resend them unchanged; left alone for a whole turn, they are set aside when that turn ends) · ` +
         `draft ${ids[1]} dismissed by you`);
 
       h.command({ op: 'publish-mode', mode: 'no-receipt' });
@@ -3118,7 +3360,10 @@ describe('held drafts: exact runs, hybrid envelopes beside a send, and turn-end 
     }
   });
 
-  it('XML tool mode: the same-round think policy is native-only, so prose beside think and a send is held like any other', async () => {
+  // #296: the policy used to be native-only, so in XML tool mode this prose
+  // was held as a resendable draft. It now keeps its round private there too,
+  // as 'deliberate privacy is never drafted' has it for native rounds.
+  it('XML tool mode: a same-round private think keeps its prose private beside a send, as in native mode', async () => {
     const h = await harness({ xml: true, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private' }] });
     try {
       const round = [text('Prose beside think.'), call('t1', 'think', { content: 'hmm' }), explicitSend('s1')];
@@ -3126,8 +3371,256 @@ describe('held drafts: exact runs, hybrid envelopes beside a send, and turn-end 
         createMockResponse(round, 'tool_use'),
         { ...createMockResponse(round), toolCalls: [] },
       ]);
-      assert.deepEqual(h.drafts().map((d) => [d.text, d.reason]), [['Prose beside think.', 'explicit-send']]);
+      assert.deepEqual(h.drafts(), [], 'never drafted');
       assert.deepEqual(h.publishes().map((p) => p.text), ['an explicit note']);
+      assert.equal(h.texts().filter((t) => t.startsWith('[delivered]')).at(-1),
+        '[delivered] nothing — 1 plain-speech segment(s) kept private (skip_reply, a drafts call or a private think)',
+        'the receipt counts it as the native one does');
+    } finally {
+      await h.close();
+    }
+  });
+
+  // The fallback's count is the XML path's alone: a native turn whose
+  // completion carries the whole turn's content counts its private round once,
+  // as routeRound did when the round ended.
+  it('native mode: a private think beside a send is counted once, though the completion carries the whole turn', async () => {
+    const h = await harness({ agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private' }] });
+    try {
+      const round = [text('Prose beside think.'), call('t1', 'think', { content: 'hmm' }), explicitSend('s1')];
+      await h.turn([
+        createMockResponse(round, 'tool_use'),
+        { ...createMockResponse(round), toolCalls: [] },
+      ]);
+      assert.deepEqual(h.drafts(), [], 'never drafted');
+      assert.equal(h.texts().filter((t) => t.startsWith('[delivered]')).at(-1),
+        '[delivered] nothing — 1 plain-speech segment(s) kept private (skip_reply, a drafts call or a private think)');
+    } finally {
+      await h.close();
+    }
+  });
+
+  // routeRound counts a private round by whether the turn was silenced as that
+  // round ended, so a send in a later round leaves it uncounted on both paths.
+  for (const xml of [false, true]) {
+    it(`${xml ? 'XML tool mode' : 'native mode'}: a private think's round before a send in a later round is counted nowhere`, async () => {
+      const h = await harness({ xml, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private' }] });
+      try {
+        const done = (id: string) => ({ type: 'tool_result', toolUseId: id, content: 'done', isError: false }) as ContentBlock;
+        const thinkRound = [text('Prose beside think.'), call('t1', 'think', { content: 'hmm' })];
+        await h.turn([
+          createMockResponse(thinkRound, 'tool_use'),
+          createMockResponse([explicitSend('s1')], 'tool_use'),
+          xml
+            ? { ...createMockResponse([...thinkRound, done('t1'), explicitSend('s1'), done('s1'), text('After the send.')]), toolCalls: [] }
+            : createMockResponse([text('After the send.')]),
+        ]);
+        // The trailing prose held shows the turn reached its delivery.
+        assert.deepEqual(h.drafts().map((d) => d.text), ['After the send.'], "the think's round is never drafted");
+        assert.deepEqual(h.publishes().map((p) => p.text), ['an explicit note']);
+        const receipts = h.texts().filter((t) => t.startsWith('[delivered]'));
+        assert.equal(receipts.length, 1, `one receipt for the turn: ${JSON.stringify(receipts)}`);
+        assert.ok(!receipts.some((t) => t.includes('kept private')), `no kept-private count: ${JSON.stringify(receipts)}`);
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
+  // A round with a private think and a refused wake is dropped by its place for
+  // both reasons, and counts as a private think's round on both paths.
+  for (const xml of [false, true]) {
+    it(`${xml ? 'XML tool mode' : 'native mode'}: a private think beside a refused wake is counted as kept private`, async () => {
+      const h = await harness({ xml, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private' }] });
+      try {
+        const done = (id: string) => ({ type: 'tool_result', toolUseId: id, content: 'done', isError: false }) as ContentBlock;
+        const round = [text('Prose beside think.'), call('t1', 'think', { content: 'hmm' }), call('w1', 'skip_reply', { reason: 'later', wake_in_seconds: 60 })];
+        await h.turn([
+          createMockResponse(round, 'tool_use'),
+          xml
+            ? { ...createMockResponse([...round, done('t1'), done('w1')]), toolCalls: [] }
+            : createMockResponse([]),
+        ]);
+        assert.deepEqual(h.publishes(), [], 'nothing goes out');
+        assert.ok(
+          h.texts().some((t) => t.includes('1 plain-speech segment(s) kept private')),
+          JSON.stringify(h.texts().filter((t) => t.startsWith('[delivered]'))),
+        );
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
+  // Under sameRoundSkipReplyTextPolicy 'ask' the turn's end holds a refused
+  // wake's round as drafts on the XML path (main's #1024), but a round that
+  // also called a private think is the think's: its words stay private and
+  // are never held, as a cut beside a private think isn't (#640's merge of
+  // main 0.35.1). The control, the same round without the think, is held.
+  for (const withThink of [true, false]) {
+    it(`XML tool mode, 'ask': a refused wake's round ${withThink ? 'beside a private think stays private, not a draft' : 'alone is held as a draft (control)'}`, async () => {
+      const h = await harness({ xml: true, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private', sameRoundSkipReplyTextPolicy: 'ask' }] });
+      try {
+        const done = (id: string) => ({ type: 'tool_result', toolUseId: id, content: 'done', isError: false }) as ContentBlock;
+        const calls = withThink ? [call('t1', 'think', { content: 'hmm' }), call('w1', 'skip_reply', { reason: 'later', wake_in_seconds: 60 })] : [call('w1', 'skip_reply', { reason: 'later', wake_in_seconds: 60 })];
+        const round = [text('Prose beside the calls.'), ...calls];
+        await h.turn([
+          createMockResponse(round, 'tool_use'),
+          { ...createMockResponse([...round, ...(withThink ? [done('t1')] : []), done('w1')]), toolCalls: [] },
+        ]);
+        assert.deepEqual(h.publishes(), [], 'nothing goes out');
+        if (withThink) {
+          assert.deepEqual(h.drafts(), [], 'no draft of words beside a private think');
+          assert.ok(
+            h.texts().some((t) => t.includes('1 plain-speech segment(s) kept private')),
+            JSON.stringify(h.texts().filter((t) => t.startsWith('[delivered]'))),
+          );
+        } else {
+          assert.deepEqual(h.drafts().map((d) => [d.text, d.reason]), [['Prose beside the calls.', 'skip-reply']]);
+        }
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
+  // Each round counts by whether the turn was silenced as it ended, so of two
+  // private rounds only the one with the send is counted, on both paths. The
+  // second round has two segments (an all-refused attempt splits it) and the
+  // first one, so the count says which was counted (finding 8 of the review
+  // of 8dbd802ba3e6).
+  for (const xml of [false, true]) {
+    it(`${xml ? 'XML tool mode' : 'native mode'}: of two private think rounds, only the one the turn was silenced at is counted`, async () => {
+      const h = await harness({ xml, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private' }] });
+      try {
+        const done = (id: string) => ({ type: 'tool_result', toolUseId: id, content: 'done', isError: false }) as ContentBlock;
+        const first = [text('First beside think.'), call('t1', 'think', { content: 'hmm' })];
+        const second = [
+          text('Second, before the attempt.'),
+          { type: 'tool_attempt', rawXml: '<invoke name="send_message"><parameter name="x">' } as unknown as ContentBlock,
+          { type: 'tool_notice', notices: [{ ordinal: 0, kind: 'refused', message: 'boundary' }] } as unknown as ContentBlock,
+          text('Second beside think.'), call('t2', 'think', { content: 'hmm' }), explicitSend('s1'),
+        ];
+        await h.turn([
+          createMockResponse(first, 'tool_use'),
+          createMockResponse(second, 'tool_use'),
+          xml
+            ? { ...createMockResponse([...first, done('t1'), ...second, done('t2'), done('s1')]), toolCalls: [] }
+            : createMockResponse([]),
+        ]);
+        assert.deepEqual(h.publishes().map((p) => p.text), ['an explicit note'], "neither round's prose goes out");
+        assert.deepEqual(h.drafts(), [], 'neither is drafted');
+        const receipts = h.texts().filter((t) => t.startsWith('[delivered]'));
+        assert.ok(
+          receipts.some((t) => t.includes('2 plain-speech segment(s) kept private')),
+          `the silenced round's two segments, not the first round's one: ${JSON.stringify(receipts)}`,
+        );
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
+  // Explicit routing has no turn-level count of a private think's round.
+  it('XML tool mode, explicit routing: a private think beside a send is kept back and counted nowhere', async () => {
+    const h = await harness({ xml: true, agents: [{ name: 'scout', proseRouting: 'explicit', sameRoundThinkTextPolicy: 'private' }] });
+    try {
+      const round = [text('Prose beside think.'), call('t1', 'think', { content: 'hmm' }), explicitSend('s1')];
+      await h.turn([
+        createMockResponse(round, 'tool_use'),
+        { ...createMockResponse(round), toolCalls: [] },
+      ]);
+      assert.deepEqual(h.publishes().map((p) => p.text), ['an explicit note']);
+      assert.deepEqual(h.drafts(), [], 'never drafted');
+      const said = h.texts().filter((t) => t.includes('kept private'));
+      assert.deepEqual(said, []);
+    } finally {
+      await h.close();
+    }
+  });
+
+  // routeRound only logs an unsilenced private-think round's prose: it counts
+  // nothing, so no receipt line says it was kept private.
+  it('XML tool mode: a private think in a turn nothing silences is withheld and counted nowhere, as in native mode', async () => {
+    const h = await harness({ xml: true, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private' }] });
+    try {
+      const round = [text('Prose beside think.'), call('t1', 'think', { content: 'hmm' })];
+      await h.turn([
+        createMockResponse(round, 'tool_use'),
+        { ...createMockResponse([...round, { type: 'tool_result', toolUseId: 't1', content: 'ok' } as unknown as ContentBlock, text('After the think.')]), toolCalls: [] },
+      ]);
+      assert.deepEqual(h.drafts(), [], 'never drafted');
+      assert.deepEqual(h.publishes().map((p) => p.text), ['After the think.'], 'only the prose after it goes out');
+      const receipts = h.texts().filter((t) => t.startsWith('[delivered]'));
+      assert.equal(receipts.length, 1, `one receipt for the turn: ${JSON.stringify(receipts)}`);
+      assert.ok(!receipts.some((t) => t.includes('kept private')), `no kept-private count: ${JSON.stringify(receipts)}`);
+    } finally {
+      await h.close();
+    }
+  });
+
+  // A stream that completes while the think round's call is still unanswered
+  // (finding 3 of the review of 8dbd802ba3e6): the native path routes the text
+  // after the call as trailing prose. The fallback keeps it back with the
+  // round, since content that ends at an unanswered call can't be told from a
+  // round cut off at max_tokens, whose text after the call is the round's own.
+  for (const xml of [false, true]) {
+    it(`${xml ? 'XML tool mode: completed while a private think is unanswered, the text after the call stays back with its round' : 'native mode: completed while a private think is unanswered, the text after the call goes out'}`, async () => {
+      const h = await harness({ xml, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private' }] });
+      try {
+        const round = [text('Private beside think.'), call('t1', 'think', { content: 'hmm' }), text('Trailing after the call.')];
+        completeWhileWaiting(h.membrane, { ...createMockResponse(round), toolCalls: [] } as NormalizedResponse);
+        await h.turn([createMockResponse(round, 'tool_use')]);
+        assert.deepEqual(h.publishes().map((p) => p.text), xml ? [] : ['Trailing after the call.']);
+        assert.deepEqual(h.drafts(), [], 'never drafted');
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
+  // An all-refused XML attempt isn't a tool round, so the prose before it is
+  // the next round's, and a private think in that round keeps it back with the
+  // round's own, on both paths (finding 13 of the review of 8dbd802ba3e6).
+  for (const xml of [false, true]) {
+    it(`${xml ? 'XML tool mode' : 'native mode'}: the prose before an all-refused attempt stays back with the private think's round it opens`, async () => {
+      const h = await harness({ xml, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private' }] });
+      try {
+        const done = (id: string) => ({ type: 'tool_result', toolUseId: id, content: 'done', isError: false }) as ContentBlock;
+        const round = [
+          text('Before the attempt.'),
+          { type: 'tool_attempt', rawXml: '<invoke name="send_message"><parameter name="x">' } as unknown as ContentBlock,
+          { type: 'tool_notice', notices: [{ ordinal: 0, kind: 'refused', message: 'boundary' }] } as unknown as ContentBlock,
+          text('Beside think.'),
+          call('t1', 'think', { content: 'hmm' }),
+        ];
+        await h.turn([
+          createMockResponse(round, 'tool_use'),
+          xml ? { ...createMockResponse([...round, done('t1'), text('After.')]), toolCalls: [] } : createMockResponse([text('After.')]),
+        ]);
+        assert.deepEqual(h.publishes().map((p) => p.text), ['After.']);
+        assert.deepEqual(h.drafts(), [], 'never drafted');
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
+  // Under disabled routing, routeRound records a private-think round's prose
+  // as suppressed before it looks at the policy, so the fallback does too, and
+  // only the withheld round's segment joins the trailing one.
+  it('XML tool mode, proseRouting disabled: the prose beside a private think counts as kept in the transcript, as in native mode', async () => {
+    const h = await harness({ xml: true, agents: [{ name: 'scout', proseRouting: 'disabled', sameRoundThinkTextPolicy: 'private' }] });
+    try {
+      const round = [text('Prose beside think.'), call('t1', 'think', { content: 'hmm' })];
+      await h.turn([
+        createMockResponse(round, 'tool_use'),
+        { ...createMockResponse([...round, { type: 'tool_result', toolUseId: 't1', content: 'ok' } as unknown as ContentBlock, text('After the think.')]), toolCalls: [] },
+      ]);
+      const receipts = h.texts().filter((t) => t.startsWith('[delivered]'));
+      assert.ok(receipts.some((t) => t.includes('2 plain-speech segment(s) kept in the transcript (proseRouting=disabled')),
+        `both segments counted once, as suppressed: ${JSON.stringify(receipts)}`);
+      assert.ok(!receipts.some((t) => t.includes('kept private')), 'and none as kept private');
     } finally {
       await h.close();
     }
@@ -3489,6 +3982,118 @@ describe('an explicit send holds plain speech only where it may have posted', ()
       }
     });
 
+    it(`${mode}: XML tool mode: a private think a script calls keeps its round's prose private`, async () => {
+      const h = await harness({ xml: true, agents: [{ name: 'scout', proseRouting: mode, sameRoundThinkTextPolicy: 'private' }], codeExecution: true });
+      try {
+        const round = [text(LINE), script('ce1', 'await tools.think({ content: "hmm" });')];
+        const done = { type: 'tool_result', toolUseId: 'ce1', content: 'done', isError: false } as ContentBlock;
+        await h.turn([
+          createMockResponse(round, 'tool_use'),
+          { ...createMockResponse([...round, done, text('After.')]), toolCalls: [] },
+        ]);
+        assert.deepEqual(inRoom(h), ['After.']);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it(`${mode}: XML tool mode: a private think a script called before it hung keeps its round's prose private`, async () => {
+      const h = await harness({ xml: true, agents: [{ name: 'scout', proseRouting: mode, sameRoundThinkTextPolicy: 'private' }], sendTool: true, codeExecution: true });
+      try {
+        await h.sendMode('hang');
+        const hangs = `await tools.think({ content: "hmm" }); await tools["discord--send_message"]({ channelId: ${JSON.stringify(GENERAL)}, text: "x" });`;
+        const round = [text(LINE), script('ce1', hangs)];
+        // The send reaches the host only after the think returned.
+        const gate = completeWhileWaiting(h.membrane, { ...createMockResponse(round), toolCalls: [] }, () => h.sends().length === 1);
+        await h.turn([createMockResponse(round, 'tool_use')]);
+        assert.equal(gate.missed, false, 'the stream completed after the script got past its think to the send');
+        assert.deepEqual(inRoom(h), []);
+        assert.deepEqual(held(h), [], 'never drafted');
+        // The turn reached its end's delivery, which counts the round kept back.
+        assert.ok(h.texts().some((t) => t.startsWith('[delivered]') && t.includes('suppressed')),
+          JSON.stringify(h.texts().filter((t) => t.startsWith('[delivered]'))));
+      } finally {
+        await h.close();
+      }
+    });
+
+    // Under the private policy a round whose watched script hasn't returned
+    // (its code names a routing tool, here the send) is kept back whether it
+    // called think or not: it may yet. So this twin, with no think, keeps its
+    // prose back too, and the case above shows a think that has run doesn't
+    // release it. A script naming no routing tool isn't watched, so isn't held.
+    it(`${mode}: XML tool mode: a script with no think still running when the stream completes keeps its round's prose back`, async () => {
+      const h = await harness({ xml: true, agents: [{ name: 'scout', proseRouting: mode, sameRoundThinkTextPolicy: 'private' }], sendTool: true, codeExecution: true });
+      try {
+        await h.sendMode('hang');
+        const hangs = `await tools["discord--send_message"]({ channelId: ${JSON.stringify(GENERAL)}, text: "x" });`;
+        const round = [text(LINE), script('ce1', hangs)];
+        const gate = completeWhileWaiting(h.membrane, { ...createMockResponse(round), toolCalls: [] }, () => h.sends().length === 1);
+        await h.turn([createMockResponse(round, 'tool_use')]);
+        assert.equal(gate.missed, false, 'the stream completed after the script\'s send reached the host');
+        assert.deepEqual(inRoom(h), []);
+        assert.deepEqual(held(h), [], 'never drafted');
+        // The turn reached its end's delivery, which counts the round kept back.
+        assert.ok(h.texts().some((t) => t.startsWith('[delivered]') && t.includes('suppressed')),
+          JSON.stringify(h.texts().filter((t) => t.startsWith('[delivered]'))));
+      } finally {
+        await h.close();
+      }
+    });
+
+    it(`${mode}: XML tool mode: a private think beside a script still running when the stream completes keeps its prose private`, async () => {
+      const h = await harness({ xml: true, agents: [{ name: 'scout', proseRouting: mode, sameRoundThinkTextPolicy: 'private' }], sendTool: true, codeExecution: true });
+      try {
+        await h.sendMode('hang');
+        const hangs = `await tools["discord--send_message"]({ channelId: ${JSON.stringify(GENERAL)}, text: "x" });`;
+        const round = [text(LINE), call('t1', 'think', { content: 'hmm' }), script('ce1', hangs)];
+        const gate = completeWhileWaiting(h.membrane, { ...createMockResponse(round), toolCalls: [] }, () => h.sends().length === 1);
+        await h.turn([createMockResponse(round, 'tool_use')]);
+        assert.equal(gate.missed, false, "the stream completed after the script's send reached the host");
+        assert.deepEqual(inRoom(h), []);
+        assert.deepEqual(held(h), [], 'never drafted');
+        // The turn reached its end's delivery, which counts the round kept back.
+        assert.ok(h.texts().some((t) => t.startsWith('[delivered]') && t.includes('suppressed')),
+          JSON.stringify(h.texts().filter((t) => t.startsWith('[delivered]'))));
+      } finally {
+        await h.close();
+      }
+    });
+
+    // A round kept back because its watched script hadn't returned counts as
+    // suppressed on the fallback path too, as the native path's withhold counts
+    // it (finding 11 of the review of 8dbd802ba3e6), whether or not an earlier
+    // send silenced the turn.
+    for (const silenced of [false, true]) {
+      it(`${mode}: a later round whose watched script hasn't returned is counted alike in native and XML tool mode${silenced ? ', after a send' : ''}`, async () => {
+        const receipts: string[][] = [];
+        for (const xml of [false, true]) {
+          // A hung send waits out the request timeout: a short one keeps these
+          // variants from waiting out the default 60 s twice (#640 R1-3).
+          const h = await harness({ xml, agents: [{ name: 'scout', proseRouting: mode, sameRoundThinkTextPolicy: 'private' }], sendTool: true, codeExecution: true, requestTimeoutMs: 1_000 });
+          try {
+            await h.sendMode('hang');
+            const done = (id: string) => ({ type: 'tool_result', toolUseId: id, content: 'done', isError: false }) as ContentBlock;
+            const hangs = `await tools["discord--send_message"]({ channelId: ${JSON.stringify(GENERAL)}, text: "x" });`;
+            const first = silenced ? [text('First.'), send('s1', GENERAL)] : [text('First.'), call('t1', 'think', { content: 'hmm' })];
+            const firstId = silenced ? 's1' : 't1';
+            const later = [text(LINE), script('ce1', hangs)];
+            const gate = completeWhileWaiting(h.membrane,
+              { ...createMockResponse(xml ? [...first, done(firstId), ...later] : later), toolCalls: [] } as NormalizedResponse,
+              () => h.sends().length === (silenced ? 2 : 1), 2);
+            await h.turn([createMockResponse(first, 'tool_use'), createMockResponse(later, 'tool_use')]);
+            assert.equal(gate.missed, false, "the stream completed after the later round's script sent");
+            assert.ok(!inRoom(h).includes(LINE), 'the later round stays back');
+            receipts.push(h.texts().filter((t) => t.startsWith('[delivered]')).map((t) => t.replace(/d-\S+/g, 'd-*')));
+          } finally {
+            await h.close();
+          }
+        }
+        assert.ok(receipts[0]!.some((t) => t.includes('suppressed')), `native counts it: ${JSON.stringify(receipts[0])}`);
+        assert.deepEqual(receipts[1], receipts[0], 'the fallback counts it as native does');
+      });
+    }
+
     it(`${mode}: a round withheld while its script runs still holds the turn's later speech to where its sends may post`, async () => {
       const h = await harness({ agents: [{ name: 'scout', proseRouting: mode }], sendTool: true, codeExecution: true });
       try {
@@ -3789,6 +4394,129 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
         assert.equal(notices(h).length, 1);
         assert.equal(published(h, SPEECH).length, 0);
         assert.equal(h.drafts().length, 0);
+      } finally {
+        await h.close();
+      }
+    });
+
+    // #640 R1-2: a round the turn-end delivery drops by its place, as a
+    // private think's, isn't speech left unposted: no notice asks to send it.
+    const thinkRound = () => createMockResponse([text(SPEECH), call('t1', 'think', { thought: 'hm' })], 'tool_use');
+
+    it("a failure after a private think's round writes no notice inviting its words out", async () => {
+      const h = await harness({ xml: true, roundPreamble: true, retries: 0, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private' }] });
+      try {
+        breakAfterToolRound(h.membrane, 'error');
+        await h.turn([thinkRound()]);
+        assert.equal(published(h, SPEECH).length, 0);
+        assert.deepEqual(notices(h), []);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("a budget restart after a private think's round carries no notice in the continuation's request", async () => {
+      const h = await harness({ xml: true, roundPreamble: true, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private', maxStreamTokens: 5 }] });
+      try {
+        onSecondStream(h.membrane, createMockResponse([text(AFTER)]));
+        await h.turn([thinkRound()]);
+        assert.equal(h.membrane.calls.length, 2, 'premise: the stream restarted once');
+        assert.ok(!asks(h.membrane.calls[1]), "the continuation's request carries no notice");
+        assert.deepEqual(notices(h), []);
+        assert.equal(published(h, SPEECH).length, 0);
+      } finally {
+        await h.close();
+      }
+    });
+
+    // #640 R2-1: one notice covers a turn's rounds, so in a turn where one
+    // round's words went unposted and another's stayed private beside a
+    // think, the notice says the private ones stay private.
+    const PRIVATE = 'The words written beside a private think.';
+    const KEPT = 'What you wrote beside think in those rounds stays private under your same-round think policy, so leave it out; if anything else should go out, send it again.';
+    const MIXED_NOTICE = `${NOTICE} Nothing you wrote before your tool calls in the rounds just above was posted. ${KEPT}`;
+    const PLAIN_NOTICE = `${NOTICE} Nothing you wrote before your tool calls in the rounds just above was posted. If any of it should go out, send it again.`;
+    const mixedRounds = () => [
+      createMockResponse([text(SPEECH), call('l1', 'channel_list', {})], 'tool_use'),
+      createMockResponse([text(PRIVATE), call('t1', 'think', { thought: 'hm' })], 'tool_use'),
+    ];
+
+    it("a failure after a mixed turn's private round names its words as private, not to be sent again", async () => {
+      const h = await harness({ xml: true, roundPreamble: true, retries: 0, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private' }] });
+      try {
+        breakAfterToolRound(h.membrane, 'error', { round: 2 });
+        await h.turn(mixedRounds());
+        assert.equal(published(h, SPEECH).length, 0);
+        assert.equal(published(h, PRIVATE).length, 0);
+        assert.deepEqual(notices(h), [MIXED_NOTICE]);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("a budget restart after a mixed turn's private round carries the private sentence in the continuation's request", async () => {
+      const h = await harness({ xml: true, roundPreamble: true, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private', maxStreamTokens: 5 }] });
+      try {
+        const [first, second] = mixedRounds();
+        first!.usage = { inputTokens: 1, outputTokens: 1 };
+        onSecondStream(h.membrane, createMockResponse([text(AFTER)]));
+        await h.turn([first!, second!]);
+        assert.equal(h.membrane.calls.length, 2, 'premise: the stream restarted once, after the second round');
+        assert.ok(JSON.stringify(h.membrane.calls[1]?.messages ?? []).includes(KEPT), "the continuation's request names the private words");
+        assert.deepEqual(notices(h), [MIXED_NOTICE]);
+        assert.equal(published(h, PRIVATE).length, 0);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("a later notice in the continuation names only its own rounds, once the restart's notice took the private sentence", async () => {
+      const h = await harness({ xml: true, roundPreamble: true, retries: 0, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private', maxStreamTokens: 5 }] });
+      try {
+        const [first, second] = mixedRounds();
+        first!.usage = { inputTokens: 1, outputTokens: 1 };
+        const later = createMockResponse([text(AFTER), call('l2', 'channel_list', {})], 'tool_use');
+        later.usage = { inputTokens: 1, outputTokens: 1 };
+        breakAfterToolRound(h.membrane, 'error', { stream: 2 });
+        onSecondStream(h.membrane, later);
+        await h.turn([first!, second!]);
+        assert.equal(h.membrane.calls.length, 2, 'premise: one restart, then the continuation failed after its round');
+        assert.deepEqual(notices(h), [MIXED_NOTICE, PLAIN_NOTICE]);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("the same mixed turn under the public policy names all its words, with no private sentence", async () => {
+      const h = await harness({ xml: true, roundPreamble: true, retries: 0 });
+      try {
+        breakAfterToolRound(h.membrane, 'error', { round: 2 });
+        await h.turn(mixedRounds());
+        assert.deepEqual(notices(h), [PLAIN_NOTICE]);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("the native twin of the mixed turn posts the first round live and writes no notice", async () => {
+      const h = await harness({ roundPreamble: true, retries: 0, agents: [{ name: 'scout', sameRoundThinkTextPolicy: 'private' }] });
+      try {
+        breakAfterToolRound(h.membrane, 'error', { round: 2 });
+        await h.turn(mixedRounds());
+        assert.equal(published(h, SPEECH).length, 1, "round 1's words went out live");
+        assert.equal(published(h, PRIVATE).length, 0);
+        assert.deepEqual(notices(h), []);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("a failure after a think's round under the public policy still names its words", async () => {
+      const h = await harness({ xml: true, roundPreamble: true, retries: 0 });
+      try {
+        breakAfterToolRound(h.membrane, 'error');
+        await h.turn([thinkRound()]);
+        assert.equal(notices(h).length, 1, notices(h).join('\n'));
       } finally {
         await h.close();
       }
@@ -4200,10 +4928,24 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
   });
 
   describe('native tool mode: the failure and stop notes', () => {
-    const HANDED_ON = 'Plain speech its rounds routed live was handed on for delivery as written, and no [delivered] line was written for it.';
-    const STILL_ROUTING = 'Some of its plain speech was still being routed when it ended, so it may yet be posted; check the channel before sending it again.';
+    const CONFIRMED = 'Confirmed delivered before that turn ended: plain speech →';
+    const ROOM_SHOWN = '#room (Guild One) (discord:g1:room)';
+    const GENERAL_SHOWN = '#general (Guild One) (discord:g1:general)';
+    const receiptOf = (...shown: string[]) =>
+      `${CONFIRMED} ${shown.join(' · ')}. No [delivered] line was written for this speech, so this note is its receipt.`;
+    const presented = (h: H, tag: string) => h.window().flatMap((m) => m.content)
+      .filter((b) => b.type === 'text').map((b) => (b as { text: string }).text).find((t) => t.startsWith(tag)) ?? '';
+    const failureNote = (h: H) => presented(h, '[inference-failed]');
+    const stopNote = (h: H) => presented(h, '[turn-interrupted]');
+    const STILL_ROUTING = "Some of that turn's plain speech was still being routed when the turn ended, so it may yet be posted; check the channel before sending it again.";
+    const CLOSED_GENERAL = `${GENERAL_SHOWN} stays closed: you closed it, and your words there don't open it.`;
+    const NOTE_OFF = 'To stop this note, set closed_channel_note to false with agent_settings.';
+    const closeGeneral = async (h: H) => {
+      const registry = (h.framework as unknown as { channelRegistry: { handleChannelToolCall(tool: string, args: Record<string, unknown>, origin: { kind: 'agent'; agentName: string }): Promise<{ success: boolean }> } }).channelRegistry;
+      assert.equal((await registry.handleChannelToolCall('channel_close', { channelId: GENERAL }, { kind: 'agent', agentName: 'scout' })).success, true);
+    };
     for (const [how, shown] of [['error', 'an error'], ['throw', 'a throw'], ['abort', "an abort that isn't a stop"]] as const) {
-      it(`a failure after a live-routed round, reported as ${shown}, says the rounds ran and the speech was handed on, and writes no receipt`, async () => {
+      it(`a failure after a live-routed round, reported as ${shown}, says the rounds ran and names the channel where the speech was confirmed delivered, and writes no receipt`, async () => {
         const h = await harness({ retries: 0 });
         try {
           breakAfterToolRound(h.membrane, how, { beforeFailure: () => speechSettled(h) });
@@ -4213,7 +4955,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
           assert.equal(published(h, PARTIAL).length, 0);
           assert.equal(markers(h).length, 1);
           assert.match(markers(h)[0]!, AFTER_ROUNDS);
-          assert.ok(markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+          assert.ok(failureNote(h).includes(receiptOf(ROOM_SHOWN)), failureNote(h));
           assert.ok(!markers(h)[0]!.includes(CUT_OFF), markers(h)[0]);
           assert.equal(receipts(h).length, 0);
           assert.equal(notices(h).length, 0);
@@ -4223,33 +4965,33 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
       });
     }
 
-    it('a failure after a round whose speech was held, not routed, says the rounds ran and nothing of handing on', async () => {
+    it('a failure after a round whose speech was held, not routed, says the rounds ran and names no delivery', async () => {
       const h = await harness({ sendTool: true, retries: 0 });
       try {
         breakAfterToolRound(h.membrane, 'error');
         await h.turn([createMockResponse([text(SPEECH), call('s1', 'discord--send_message', { channelId: ROOM, text: 'an explicit note' })], 'tool_use')]);
         assert.equal(published(h, SPEECH).length, 0, 'premise: the speech was held');
         assert.match(markers(h)[0]!, AFTER_ROUNDS);
-        assert.ok(!markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+        assert.ok(!markers(h)[0]!.includes(CONFIRMED), markers(h)[0]);
       } finally {
         await h.close();
       }
     });
 
-    it('explicit mode: a failure says nothing of handing on', async () => {
+    it('explicit mode: a failure after a >> send delivered live names no channel', async () => {
       const h = await harness({ agents: [{ name: 'scout', proseRouting: 'explicit' }], retries: 0 });
       try {
         breakAfterToolRound(h.membrane, 'error', { beforeFailure: () => speechSettled(h) });
         await h.turn([createMockResponse([text(`>>#room ${SPEECH}`), call('l1', 'channel_list', {})], 'tool_use')]);
         await h.until(() => published(h, SPEECH).length === 1, 'premise: the envelope was delivered live');
         assert.equal(markers(h).length, 1, 'premise: the turn failed');
-        assert.ok(!markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+        assert.ok(!markers(h)[0]!.includes(CONFIRMED), markers(h)[0]);
       } finally {
         await h.close();
       }
     });
 
-    it('hybrid mode: a failure after a round whose speech went to its locus says it was handed on; one kept private by >>>skip_reply says nothing of it', async () => {
+    it('hybrid mode: a failure after a round whose speech went to its locus names the locus; one kept private by >>>skip_reply names no delivery', async () => {
       for (const [words, live] of [[SPEECH, true], [`>>>skip_reply ${SPEECH}`, false]] as const) {
         const h = await harness({ agents: [{ name: 'scout', proseRouting: 'hybrid' }], retries: 0 });
         try {
@@ -4258,14 +5000,15 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
           if (live) await h.until(() => published(h, SPEECH).length === 1, 'premise: the speech went to its locus');
           else assert.equal(published(h, SPEECH).length, 0, 'premise: the speech was kept private');
           assert.equal(markers(h).length, 1, 'premise: the turn failed');
-          assert.equal(markers(h)[0]!.includes(HANDED_ON), live, markers(h)[0]);
+          assert.equal(markers(h)[0]!.includes(CONFIRMED), live, markers(h)[0]);
+          if (live) assert.ok(failureNote(h).includes(receiptOf(ROOM_SHOWN)), failureNote(h));
         } finally {
           await h.close();
         }
       }
     });
 
-    it("a user's Stop after a round that wrote nothing says nothing of handing on", async () => {
+    it("a user's Stop after a round that wrote nothing names no delivery", async () => {
       const h = await harness({});
       try {
         breakAfterToolRound(h.membrane, 'stop');
@@ -4277,7 +5020,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
         await turnEnded(h);
         const notes = h.texts().filter((t) => t.startsWith('[turn-interrupted]'));
         assert.equal(notes.length, 1);
-        assert.ok(!notes[0]!.includes(HANDED_ON), notes[0]);
+        assert.ok(!notes[0]!.includes(CONFIRMED), notes[0]);
       } finally {
         await h.close();
       }
@@ -4297,14 +5040,179 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
       }
     });
 
-    it("hybrid mode: a failure after a round whose >>> envelope was delivered says it was handed on", async () => {
+    it("hybrid mode: a failure after a round whose >>> envelope was delivered names its channel", async () => {
       const h = await harness({ agents: [{ name: 'scout', proseRouting: 'hybrid' }], retries: 0 });
       try {
         breakAfterToolRound(h.membrane, 'error', { beforeFailure: () => speechSettled(h) });
         await h.turn([createMockResponse([text(`>>>${ROOM} ${SPEECH}`), call('l1', 'channel_list', {})], 'tool_use')]);
         await h.until(() => published(h, SPEECH).length === 1, 'premise: the envelope was delivered');
         assert.equal(markers(h).length, 1, 'premise: the turn failed');
-        assert.ok(markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+        assert.ok(failureNote(h).includes(receiptOf(ROOM_SHOWN)), failureNote(h));
+      } finally {
+        await h.close();
+      }
+    });
+
+    it('hybrid mode: a failure after a round whose >>> envelope went to another channel names that channel in the note the resident is shown, and not its locus', async () => {
+      const h = await harness({ agents: [{ name: 'scout', proseRouting: 'hybrid' }], retries: 0 });
+      try {
+        breakAfterToolRound(h.membrane, 'error', { beforeFailure: () => speechSettled(h) });
+        await h.turn([createMockResponse([text(`>>>${GENERAL} ${SPEECH}`), call('l1', 'channel_list', {})], 'tool_use')]);
+        await h.until(() => published(h, SPEECH).length === 1, 'premise: the envelope was delivered');
+        assert.deepEqual(published(h, SPEECH).map((p) => p.channelId), [GENERAL]);
+        assert.ok(failureNote(h).includes(receiptOf(GENERAL_SHOWN)), failureNote(h));
+        assert.ok(!failureNote(h).includes(ROOM_SHOWN), failureNote(h));
+        assert.ok(!failureNote(h).includes('stays closed') && !failureNote(h).includes(NOTE_OFF), failureNote(h));
+        assert.equal(receipts(h).length, 0);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it('hybrid mode: a failure after a round whose >>> envelope went to a channel the resident closed adds the closed-channel note after the list, as a [delivered] line does', async () => {
+      const h = await harness({ agents: [{ name: 'scout', proseRouting: 'hybrid' }], retries: 0 });
+      try {
+        await closeGeneral(h);
+        breakAfterToolRound(h.membrane, 'error', { beforeFailure: () => speechSettled(h) });
+        await h.turn([createMockResponse([text(`>>>${GENERAL} ${SPEECH}`), call('l1', 'channel_list', {})], 'tool_use')]);
+        await h.until(() => published(h, SPEECH).length === 1, 'premise: the envelope was delivered');
+        assert.deepEqual(published(h, SPEECH).map((p) => p.channelId), [GENERAL]);
+        const note = failureNote(h);
+        assert.ok(note.includes(`${receiptOf(GENERAL_SHOWN)} ${CLOSED_GENERAL}`), note);
+        assert.ok(note.indexOf(NOTE_OFF) > note.indexOf(CLOSED_GENERAL), note);
+        assert.equal(receipts(h).length, 0);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("hybrid mode: a user's Stop after a round whose >>> envelope went to a channel the resident closed adds the closed-channel note after the list", async () => {
+      const h = await harness({ agents: [{ name: 'scout', proseRouting: 'hybrid' }] });
+      try {
+        await closeGeneral(h);
+        breakAfterToolRound(h.membrane, 'stop', { stopEnds: 'aborted' });
+        h.membrane.pushResponse(createMockResponse([text(`>>>${GENERAL} ${SPEECH}`), call('l1', 'channel_list', {})], 'tool_use'));
+        h.membrane.pushResponse(createMockResponse([]));
+        h.command({ op: 'incoming', channelId: ROOM, messageId: `in-${Date.now()}`, mode: 'addressed', text: 'a question' });
+        await h.until(() => h.messages().some((m) => m.content.some((b) => b.type === 'tool_result')), "the round's results are stored");
+        await h.until(() => published(h, SPEECH).length === 1, 'premise: the envelope was delivered');
+        await speechSettled(h);
+        assert.deepEqual(published(h, SPEECH).map((p) => p.channelId), [GENERAL]);
+        assert.equal(h.framework.abortInference('scout', 'operator stop'), true);
+        await turnEnded(h);
+        const note = stopNote(h);
+        assert.ok(note.includes(`${receiptOf(GENERAL_SHOWN)} ${CLOSED_GENERAL}`), note);
+        assert.ok(note.indexOf(NOTE_OFF) > note.indexOf(CLOSED_GENERAL), note);
+        assert.equal(receipts(h).length, 0);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it('locked mode: a failure after a live-routed round names the locked channel, and not the channel that woke the turn', async () => {
+      const h = await harness({ agents: [{ name: 'scout', proseRouting: 'locked', proseLock: GENERAL }], retries: 0 });
+      try {
+        breakAfterToolRound(h.membrane, 'error', { beforeFailure: () => speechSettled(h) });
+        await h.turn([round()]);
+        await h.until(() => published(h, SPEECH).length === 1, 'premise: the speech was routed live');
+        assert.deepEqual(published(h, SPEECH).map((p) => p.channelId), [GENERAL]);
+        assert.ok(failureNote(h).includes(receiptOf(GENERAL_SHOWN)), failureNote(h));
+        assert.ok(!failureNote(h).includes(ROOM_SHOWN), failureNote(h));
+        assert.equal(receipts(h).length, 0);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("locked mode: a user's Stop after a live-routed round names the locked channel, and not the channel that woke the turn", async () => {
+      const h = await harness({ agents: [{ name: 'scout', proseRouting: 'locked', proseLock: GENERAL }] });
+      try {
+        breakAfterToolRound(h.membrane, 'stop', { stopEnds: 'aborted' });
+        await startTurn(h);
+        await h.until(() => published(h, SPEECH).length === 1, "premise: the round's speech was routed live");
+        await speechSettled(h);
+        assert.deepEqual(published(h, SPEECH).map((p) => p.channelId), [GENERAL]);
+        assert.equal(h.framework.abortInference('scout', 'operator stop'), true);
+        await turnEnded(h);
+        assert.ok(stopNote(h).includes(receiptOf(GENERAL_SHOWN)), stopNote(h));
+        assert.ok(!stopNote(h).includes(ROOM_SHOWN), stopNote(h));
+        assert.equal(receipts(h).length, 0);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it('locus mode: two rounds delivered to one channel name it once', async () => {
+      const h = await harness({ retries: 0 });
+      try {
+        failAfterRounds(h.membrane, 2, { afterRound: () => speechSettled(h) });
+        await h.turn([
+          createMockResponse([text(SPEECH), call('l1', 'channel_list', {})], 'tool_use'),
+          createMockResponse([text(AFTER), call('l2', 'channel_list', {})], 'tool_use'),
+        ]);
+        assert.deepEqual(published(h, SPEECH).map((p) => p.channelId), [ROOM], 'premise: the first round was delivered');
+        assert.deepEqual(published(h, AFTER).map((p) => p.channelId), [ROOM], 'premise: the second round was delivered');
+        assert.ok(failureNote(h).includes(receiptOf(ROOM_SHOWN)), failureNote(h));
+      } finally {
+        await h.close();
+      }
+    });
+
+    it('hybrid mode: two rounds delivered to two channels name both, in delivery order', async () => {
+      const h = await harness({ agents: [{ name: 'scout', proseRouting: 'hybrid' }], retries: 0 });
+      try {
+        failAfterRounds(h.membrane, 2, { afterRound: () => speechSettled(h) });
+        await h.turn([
+          createMockResponse([text(`>>>${GENERAL} ${SPEECH}`), call('l1', 'channel_list', {})], 'tool_use'),
+          createMockResponse([text(`>>>${ROOM} ${AFTER}`), call('l2', 'channel_list', {})], 'tool_use'),
+        ]);
+        assert.deepEqual(published(h, SPEECH).map((p) => p.channelId), [GENERAL], 'premise: the first round went to #general');
+        assert.deepEqual(published(h, AFTER).map((p) => p.channelId), [ROOM], 'premise: the second round went to #room');
+        assert.ok(failureNote(h).includes(receiptOf(GENERAL_SHOWN, ROOM_SHOWN)), failureNote(h));
+      } finally {
+        await h.close();
+      }
+    });
+
+    it('hybrid mode: a failure after one confirmed delivery and one to another channel still being routed names only the first, and says the rest may yet be posted', async () => {
+      const h = await harness({ agents: [{ name: 'scout', proseRouting: 'hybrid' }], retries: 0 });
+      try {
+        const modes = () => jsonLines<{ event: string }>(join(h.dir, 'status.jsonl')).filter((e) => e.event === 'publish-mode').length;
+        failAfterRounds(h.membrane, 2, {
+          afterRound: async (round) => {
+            if (round !== 1) return;
+            await speechSettled(h);
+            assert.deepEqual(published(h, SPEECH).map((p) => p.channelId), [ROOM], 'premise: the first round was delivered');
+            const before = modes();
+            h.command({ op: 'publish-mode', mode: 'hang' });
+            await h.until(() => modes() > before, 'the publish mode');
+          },
+        });
+        await h.turn([
+          createMockResponse([text(SPEECH), call('l1', 'channel_list', {})], 'tool_use'),
+          createMockResponse([text(`>>>${GENERAL} ${AFTER}`), call('l2', 'channel_list', {})], 'tool_use'),
+        ]);
+        assert.equal(published(h, AFTER).length, 0, 'premise: the second round was not confirmed');
+        assert.ok(failureNote(h).includes(receiptOf(ROOM_SHOWN)), failureNote(h));
+        assert.ok(!failureNote(h).includes(GENERAL_SHOWN), failureNote(h));
+        assert.ok(failureNote(h).includes(STILL_ROUTING), failureNote(h));
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("hybrid mode: the turn after a failed one names only its own deliveries in its [delivered] line", async () => {
+      const h = await harness({ agents: [{ name: 'scout', proseRouting: 'hybrid' }], retries: 0 });
+      try {
+        breakAfterToolRound(h.membrane, 'error', { beforeFailure: () => speechSettled(h) });
+        await h.turn([createMockResponse([text(`>>>${GENERAL} ${SPEECH}`), call('l1', 'channel_list', {})], 'tool_use')]);
+        await h.until(() => published(h, SPEECH).length === 1, 'premise: the failed turn delivered its speech');
+        assert.deepEqual(published(h, SPEECH).map((p) => p.channelId), [GENERAL], 'premise: to #general');
+        assert.ok(failureNote(h).includes(receiptOf(GENERAL_SHOWN)), 'premise: the failed turn named #general');
+        await h.turn([createMockResponse([text(AFTER)])]);
+        await h.until(() => published(h, AFTER).length === 1, 'the next turn posts its speech');
+        await h.until(() => receipts(h).length === 1, "the next turn's receipt");
+        assert.equal(receipts(h)[0], `[delivered] plain speech → ${ROOM_SHOWN}`);
       } finally {
         await h.close();
       }
@@ -4318,7 +5226,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
         await h.turn([createMockResponse([text(SPEECH), call('l1', 'channel_list', {})], 'tool_use')]);
         assert.equal(markers(h).length, 1, 'premise: the turn failed');
         assert.ok(markers(h)[0]!.includes(STILL_ROUTING), markers(h)[0]);
-        assert.ok(!markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+        assert.ok(!markers(h)[0]!.includes(CONFIRMED), markers(h)[0]);
       } finally {
         await h.close();
       }
@@ -4335,14 +5243,14 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
         });
         await h.turn([createMockResponse([text(SPEECH), call('l1', 'channel_list', {})], 'tool_use')]);
         assert.equal(markers(h).length, 1, 'premise: the turn failed');
-        assert.ok(markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+        assert.ok(failureNote(h).includes(receiptOf(ROOM_SHOWN)), failureNote(h));
         assert.ok(!markers(h)[0]!.includes(STILL_ROUTING), markers(h)[0]);
       } finally {
         await h.close();
       }
     });
 
-    it('locus mode: a failure while the delivery is still being routed says it may yet be posted, and nothing of handing on', async () => {
+    it('locus mode: a failure while the delivery is still being routed says it may yet be posted, and names no delivery', async () => {
       const h = await harness({ retries: 0 });
       try {
         h.command({ op: 'publish-mode', mode: 'hang' });
@@ -4350,7 +5258,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
         await h.turn([round()]);
         assert.equal(markers(h).length, 1, 'premise: the turn failed');
         assert.ok(markers(h)[0]!.includes(STILL_ROUTING), markers(h)[0]);
-        assert.ok(!markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+        assert.ok(!markers(h)[0]!.includes(CONFIRMED), markers(h)[0]);
       } finally {
         await h.close();
       }
@@ -4365,7 +5273,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
           await h.turn([round()]);
           assert.ok(h.texts().some((t) => t.startsWith('[discord-send-failed]') && t.includes(said)), h.texts().join('\n'));
           assert.equal(markers(h).length, 1, 'premise: the turn failed');
-          assert.ok(!markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+          assert.ok(!markers(h)[0]!.includes(CONFIRMED), markers(h)[0]);
           assert.ok(!markers(h)[0]!.includes(STILL_ROUTING), markers(h)[0]);
         } finally {
           await h.close();
@@ -4373,7 +5281,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
       });
     }
 
-    it("locus mode: a user's Stop while the delivery is still being routed says it may yet be posted, and nothing of handing on", async () => {
+    it("locus mode: a user's Stop while the delivery is still being routed says it may yet be posted, and names no delivery", async () => {
       const h = await harness({});
       try {
         h.command({ op: 'publish-mode', mode: 'hang' });
@@ -4384,7 +5292,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
         const notes = h.texts().filter((t) => t.startsWith('[turn-interrupted]'));
         assert.equal(notes.length, 1);
         assert.ok(notes[0]!.includes(STILL_ROUTING), notes[0]);
-        assert.ok(!notes[0]!.includes(HANDED_ON), notes[0]);
+        assert.ok(!notes[0]!.includes(CONFIRMED), notes[0]);
       } finally {
         await h.close();
       }
@@ -4399,7 +5307,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
           await h.turn([createMockResponse([text(SPEECH), call('l1', 'channel_list', {})], 'tool_use')]);
           assert.ok(h.texts().some((t) => t.startsWith('[discord-send-failed]') && t.includes(said)), h.texts().join('\n'));
           assert.equal(markers(h).length, 1, 'premise: the turn failed');
-          assert.ok(!markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+          assert.ok(!markers(h)[0]!.includes(CONFIRMED), markers(h)[0]);
           assert.ok(!markers(h)[0]!.includes(STILL_ROUTING), markers(h)[0]);
         } finally {
           await h.close();
@@ -4415,7 +5323,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
         await h.turn([createMockResponse([text(`>>>${ROOM} ${SPEECH}`), call('l1', 'channel_list', {})], 'tool_use')]);
         assert.ok(h.publishes().some((p) => p.event === 'publish-refused'), 'premise: the delivery was refused');
         assert.equal(markers(h).length, 1, 'premise: the turn failed');
-        assert.ok(!markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+        assert.ok(!markers(h)[0]!.includes(CONFIRMED), markers(h)[0]);
         assert.ok(!markers(h)[0]!.includes(STILL_ROUTING), markers(h)[0]);
       } finally {
         await h.close();
@@ -4493,7 +5401,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
       }
     });
 
-    it("a retry that fails before any round of its own, after the turn's first stream routed one live, says the rounds ran and the speech was handed on", async () => {
+    it("a retry that fails before any round of its own, after the turn's first stream routed one live, says the rounds ran and names where the speech was confirmed delivered", async () => {
       const h = await harness({ retries: 1 });
       try {
         breakAfterToolRound(h.membrane, 'error', { beforeFailure: () => speechSettled(h) });
@@ -4502,13 +5410,13 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
         assert.equal(h.membrane.calls.length, 2, 'premise: the retry ran');
         assert.equal(markers(h).length, 1);
         assert.match(markers(h)[0]!, AFTER_ROUNDS);
-        assert.ok(markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+        assert.ok(failureNote(h).includes(receiptOf(ROOM_SHOWN)), failureNote(h));
       } finally {
         await h.close();
       }
     });
 
-    it("a retry whose request can't be built says the rounds ran and the speech was handed on", async () => {
+    it("a retry whose request can't be built says the rounds ran and names where the speech was confirmed delivered", async () => {
       const h = await harness({ retries: 1 });
       try {
         breakAfterToolRound(h.membrane, 'error', { beforeFailure: () => speechSettled(h) });
@@ -4517,13 +5425,13 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
         assert.equal(compiles(), 2, 'premise: the retry tried to start');
         assert.equal(markers(h).length, 1);
         assert.match(markers(h)[0]!, AFTER_ROUNDS);
-        assert.ok(markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+        assert.ok(failureNote(h).includes(receiptOf(ROOM_SHOWN)), failureNote(h));
       } finally {
         await h.close();
       }
     });
 
-    it('a silent turn whose retry fails before a round of its own says the rounds ran, and nothing of handing on', async () => {
+    it('a silent turn whose retry fails before a round of its own says the rounds ran, and names no delivery', async () => {
       const h = await harness({ retries: 1 });
       try {
         breakAfterToolRound(h.membrane, 'error');
@@ -4532,14 +5440,14 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
         assert.equal(h.membrane.calls.length, 2, 'premise: the retry ran');
         assert.equal(markers(h).length, 1);
         assert.match(markers(h)[0]!, AFTER_ROUNDS);
-        assert.ok(!markers(h)[0]!.includes(HANDED_ON), markers(h)[0]);
+        assert.ok(!markers(h)[0]!.includes(CONFIRMED), markers(h)[0]);
       } finally {
         await h.close();
       }
     });
 
     for (const [stopEnds, shown] of [['aborted', 'an aborted event'], ['error', 'an error'], ['silent', 'a silent end'], ['throw', 'a throw']] as const) {
-      it(`a user's Stop the stream reports as ${shown}, after a live-routed round, says the speech was handed on, and posts nothing more`, async () => {
+      it(`a user's Stop the stream reports as ${shown}, after a live-routed round, names where the speech was confirmed delivered, and posts nothing more`, async () => {
         const h = await harness({});
         try {
           breakAfterToolRound(h.membrane, 'stop', { stopEnds });
@@ -4552,7 +5460,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
           assert.equal(h.publishes().length, before);
           const notes = h.texts().filter((t) => t.startsWith('[turn-interrupted]'));
           assert.equal(notes.length, 1);
-          assert.ok(notes[0]!.includes(HANDED_ON), notes[0]);
+          assert.ok(stopNote(h).includes(receiptOf(ROOM_SHOWN)), stopNote(h));
           assert.ok(!notes[0]!.includes(CUT_OFF), notes[0]);
           assert.equal(receipts(h).length, 0);
         } finally {
@@ -4561,7 +5469,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
       });
     }
 
-    it("a user's Stop during the retry's wait says the failed stream's speech was handed on", async () => {
+    it("a user's Stop during the retry's wait names where the failed stream's speech was confirmed delivered", async () => {
       const h = await harness({ retries: 1, retryDelayMs: 60_000 });
       try {
         const failed = traced(h, 'inference:failed');
@@ -4573,7 +5481,7 @@ describe('a turn whose stream fails or is stopped after a tool round', () => {
         assert.equal(h.membrane.calls.length, 1, 'premise: the retry never ran');
         const notes = h.texts().filter((t) => t.startsWith('[turn-interrupted]'));
         assert.equal(notes.length, 1);
-        assert.ok(notes[0]!.includes(HANDED_ON), notes[0]);
+        assert.ok(stopNote(h).includes(receiptOf(ROOM_SHOWN)), stopNote(h));
       } finally {
         await h.close();
       }
@@ -4766,10 +5674,10 @@ describe('a heartbeat turn holds its plain speech as drafts', () => {
       // answer is queued as its stream opens.
       onSecondStream(h.membrane, createMockResponse([text('continued heartbeat words')]));
       await h.turn([createMockResponse([text('first heartbeat words')])], 'scout', 'heartbeat');
-      await h.until(() => h.drafts().length >= 2, 'the continuation');
+      await h.until(() => h.kept().length >= 2, 'the continuation');
       await h.framework.runUntilIdle();
       assert.deepEqual(h.publishes(), [], 'neither the turn nor its continuation posted');
-      assert.deepEqual(h.drafts().map((d) => d.text).reverse(), ['first heartbeat words', 'continued heartbeat words']);
+      assert.deepEqual(h.kept().map((d) => d.text).reverse(), ['first heartbeat words', 'continued heartbeat words']);
       assert.equal(h.texts().filter((t) => t.startsWith('[routing] This turn came from your heartbeat')).length, 1,
         'the continuation is not told again');
       assert.ok(h.texts().some((t) => t.startsWith('[continue]') && t.includes('are held as drafts, as on the heartbeat')),
@@ -4986,7 +5894,7 @@ describe('sameRoundSkipReplyTextPolicy', () => {
   const asksWhere = (result: string, id: string): void => {
     assert.ok(result.startsWith(opening(id)), result);
     assert.ok(result.includes(`drafts(action: "resend", draftIds: ["${id}"], destination: "#room") delivers it unchanged`), result);
-    assert.ok(result.includes(`drafts(action: "dismiss", draftIds: ["${id}"]) sets it aside.`), result);
+    assert.ok(result.includes("left alone for a whole turn, it is set aside when that turn ends."), result);
     assert.match(result, /call skip_reply again/);
     assert.match(result, /wake_in_seconds/);
     assert.match(result, /\breason\b/);
@@ -5297,9 +6205,12 @@ describe('sameRoundSkipReplyTextPolicy', () => {
     }
   });
 
-  it('XML tool mode: the policy changes nothing, so nothing is refused and nothing is held', async () => {
+  it('XML tool mode, where the cancelled stream reports no partial content: nothing is refused, nothing is held, nothing throws, and a line says so', async () => {
     const h = await harness({ ...asking(), xml: true, roundPreamble: true });
     const ended = endings(h);
+    const lines: string[] = [];
+    const error = console.error;
+    console.error = (...args: unknown[]) => { lines.push(args.map(String).join(' ')); };
     try {
       await h.turn([
         createMockResponse([text('First words.'), call('l1', 'channel_list', {})], 'tool_use'),
@@ -5308,7 +6219,9 @@ describe('sameRoundSkipReplyTextPolicy', () => {
       assert.equal(ended(), 1, 'never refused');
       assert.deepEqual(h.drafts(), []);
       assert.deepEqual(h.publishes(), []);
+      assert.ok(lines.some((l) => l === "[skip-reply] agent=scout: the turn's stream was cancelled with no partial content, so the text beside its skip_reply isn't held"), lines.filter((l) => l.startsWith('[skip-reply]')).join(' | '));
     } finally {
+      console.error = error;
       await h.close();
     }
   });
@@ -5454,6 +6367,807 @@ describe('sameRoundSkipReplyTextPolicy', () => {
     } finally {
       await framework.stop();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  describe("the agent's own switch: agent_settings' same_round_skip_reply_text_policy", () => {
+    type Harness = Awaited<ReturnType<typeof harness>>;
+    const shown = (settings: unknown): unknown =>
+      typeof settings === 'object' && settings !== null && 'sameRoundSkipReplyTextPolicy' in settings ? settings.sameRoundSkipReplyTextPolicy : undefined;
+    const setTo = (id: string, policy: unknown) => call(id, 'agent_settings', { action: 'update', same_round_skip_reply_text_policy: policy });
+    let made = 0;
+    const settings = (h: Harness, input: Record<string, unknown>, agent = 'scout') =>
+      h.framework.executeToolCall({ id: `settings-${++made}`, name: 'agent_settings', input, callerAgentName: agent });
+    const inForce = async (h: Harness) => shown((await settings(h, { action: 'get' })).data);
+    const parsed = (result: string): unknown => JSON.parse(result);
+    const config = (policy?: 'private' | 'ask') => ({ agents: [{ name: 'scout', ...(policy ? { sameRoundSkipReplyTextPolicy: policy } : {}) }] });
+    const HEARTBEAT_HELD = "[routing] This turn came from your heartbeat, not from a channel, so plain speech here isn't posted: it's held as a draft you can send with the drafts tool. An explicit send reaches a channel now.";
+    const HEARTBEAT_PRIVATE = "[routing] This turn came from your heartbeat, not from a channel, so plain speech here isn't posted: it's held as a draft you can send with the drafts tool, except in a round that calls skip_reply, where it stays private and isn't held. An explicit send reaches a channel now.";
+
+    it("get shows 'private' with nothing set, and 'ask' where the config says 'ask'", async () => {
+      for (const [policy, expected] of [[undefined, 'private'], ['ask', 'ask']] as const) {
+        const h = await harness(config(policy));
+        try {
+          assert.equal(await inForce(h), expected);
+        } finally {
+          await h.close();
+        }
+      }
+    });
+
+    for (const policy of [undefined, 'private'] as const) {
+      it(`after its own update to 'ask'${policy ? ` over a config of '${policy}'` : ''}, a later response's text beside skip_reply is held, and the skip_reply is refused once, naming the draft`, async () => {
+        const h = await harness(config(policy));
+        try {
+          await h.turn([createMockResponse([setTo('a1', 'ask')], 'tool_use'), createMockResponse([])]);
+          await h.turn([
+            createMockResponse([text(WORDS), call('k1', 'skip_reply', {})], 'tool_use'),
+            createMockResponse([call('k2', 'skip_reply', {})], 'tool_use'),
+          ]);
+          const held = h.drafts();
+          assert.deepEqual(held.map((d) => [d.text, d.reason]), [[WORDS, 'skip-reply']]);
+          asksWhere(h.toolResults()[0]!, held[0]!.id);
+          assert.ok(roundTaken(h, 'k2'), 'the refusal let the turn go on to a second round');
+          assert.deepEqual(h.publishes(), []);
+        } finally {
+          await h.close();
+        }
+      });
+    }
+
+    for (const [from, to] of [['private', 'ask'], ['ask', 'private']] as const) {
+      it(`a skip_reply in the response that changes the policy from '${from}' to '${to}' is under '${from}'`, async () => {
+        const h = await harness(config(from));
+        const ended = endings(h);
+        try {
+          await h.turn([
+            createMockResponse([text(WORDS), setTo('a1', to), call('k1', 'skip_reply', {})], 'tool_use'),
+            createMockResponse([call('k2', 'skip_reply', {})], 'tool_use'),
+          ]);
+          assert.equal(await inForce(h), to, 'premise: the change applied');
+          assert.equal(ended(), 1, 'a skip_reply ended the turn');
+          if (from === 'ask') {
+            const held = h.drafts();
+            assert.deepEqual(held.map((d) => [d.text, d.reason]), [[WORDS, 'skip-reply']]);
+            asksWhere(h.toolResults()[1]!, held[0]!.id);
+            assert.ok(roundTaken(h, 'k2'), 'the refusal let the turn go on to a second round');
+          } else {
+            assert.deepEqual(h.drafts(), [], 'the text stays private and is not held');
+            assert.ok(!roundTaken(h, 'k2'), 'the first skip_reply ran: no second round');
+          }
+        } finally {
+          await h.close();
+        }
+      });
+    }
+
+    it("its own choice outlives a restart, over its config's", async () => {
+      const h = await harness(config('private'));
+      try {
+        await h.turn([createMockResponse([setTo('a1', 'ask')], 'tool_use'), createMockResponse([])]);
+        await h.restart();
+        await h.turn([
+          createMockResponse([text(WORDS), call('k1', 'skip_reply', {})], 'tool_use'),
+          createMockResponse([call('k2', 'skip_reply', {})], 'tool_use'),
+        ]);
+        const held = h.drafts();
+        assert.deepEqual(held.map((d) => [d.text, d.reason]), [[WORDS, 'skip-reply']]);
+        asksWhere(h.toolResults()[0]!, held[0]!.id);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("a reset that names the field, and a reset that names nothing, each put the config's value back", async () => {
+      const h = await harness(config('ask'));
+      try {
+        for (const reset of [{ action: 'reset', settings: ['same_round_skip_reply_text_policy'] }, { action: 'reset' }]) {
+          const set = await settings(h, { action: 'update', same_round_skip_reply_text_policy: 'private' });
+          assert.equal(shown(set.data), 'private', `premise: its own choice; ${set.error ?? ''}`);
+          const result = await settings(h, reset);
+          assert.equal(shown(result.data), 'ask', JSON.stringify(reset));
+        }
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("on a round without verbatim content (the XML tool path), an update to 'ask' is taken with the call's other settings", async () => {
+      const h = await harness({ ...config('private'), xml: true, roundPreamble: true });
+      try {
+        assert.equal(h.framework.getAgentRuntimeSettings('scout').sendSilencing, true, "premise: the harness's config");
+        await h.turn([
+          createMockResponse([call('a1', 'agent_settings', { action: 'update', same_round_skip_reply_text_policy: 'ask', send_silencing: false })], 'tool_use'),
+          createMockResponse([]),
+        ]);
+        const [taken] = h.toolResults();
+        assert.equal(shown(parsed(taken!)), 'ask', taken);
+        assert.equal(h.framework.getAgentRuntimeSettings('scout').sendSilencing, false, "the call's other setting applied");
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("refuses a value other than 'private' or 'ask', naming both, before any of the call applies", async () => {
+      const h = await harness();
+      try {
+        for (const value of ['Ask', 'public', true]) {
+          const result = await settings(h, { action: 'update', same_round_skip_reply_text_policy: value, send_silencing: false });
+          assert.equal(result.success, false, JSON.stringify(value));
+          assert.equal(result.isError, true, JSON.stringify(value));
+          assert.equal(result.error, "same_round_skip_reply_text_policy must be 'private' or 'ask'. Nothing in this call was changed.");
+        }
+        assert.equal(await inForce(h), 'private');
+        assert.equal(h.framework.getAgentRuntimeSettings('scout').sendSilencing, true, "the call's other setting was not applied");
+      } finally {
+        await h.close();
+      }
+    });
+
+    for (const [policy, own] of [[undefined, 'ask'], ['ask', 'private']] as const) {
+      it(`the heartbeat turn's notice follows its own '${own}' over ${policy ? `a config of '${policy}'` : 'no config'}`, async () => {
+        const h = await harness(config(policy));
+        try {
+          await h.turn([createMockResponse([setTo('a1', own)], 'tool_use'), createMockResponse([])]);
+          await h.turn([createMockResponse([])], 'scout', 'heartbeat');
+          const notice = h.texts().filter((t) => t.startsWith('[routing] This turn came from your heartbeat')).at(-1);
+          assert.equal(notice, own === 'ask' ? HEARTBEAT_HELD : HEARTBEAT_PRIVATE);
+        } finally {
+          await h.close();
+        }
+      });
+    }
+
+    it("a derived agent starts at 'private' where its parent's own choice is 'ask'", async () => {
+      const h = await harness();
+      try {
+        const set = await settings(h, { action: 'update', same_round_skip_reply_text_policy: 'ask' });
+        assert.equal(shown(set.data), 'ask', `premise: the parent's own choice; ${set.error ?? ''}`);
+        const fork = await h.framework.deriveAgent({
+          name: 'fork-1', from: 'scout', mode: 'copy',
+          framing: [{ participant: 'user', content: [{ type: 'text', text: 'You are the fork.' }] }],
+        });
+        try {
+          assert.equal(shown(fork.agent.getRuntimeSettings()), 'private');
+        } finally {
+          fork.cleanup();
+        }
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("the subconscious starts at 'private' where the resident's own choice is 'ask'", async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'skip-reply-subconscious-own-'));
+      const create = (subconscious: boolean) => AgentFramework.create({
+        storePath: join(dir, 'store.chronicle'), membrane: new MockMembrane().asMembrane(),
+        agents: [{ name: 'scout', model: 'test-model', systemPrompt: 'You are scout.' }],
+        ...(subconscious ? { subconscious: { enabled: true, reader: 'persistent' as const, systemPrompt: 'Read for scout.' } } : {}),
+        modules: [], syncIntervalMs: 0, maintenanceIntervalMs: 0,
+      });
+      let framework = await create(false);
+      try {
+        const set = await framework.executeToolCall({ id: 'a1', name: 'agent_settings', input: { action: 'update', same_round_skip_reply_text_policy: 'ask' }, callerAgentName: 'scout' });
+        assert.equal(shown(set.data), 'ask', `premise: the resident's own choice; ${set.error ?? ''}`);
+        await framework.stop();
+        framework = await create(true);
+        assert.equal(shown(framework.getAgentRuntimeSettings('scout')), 'ask', "premise: the resident's choice is restored");
+        assert.equal(shown(framework.getAgentRuntimeSettings('Subconscious')), 'private');
+      } finally {
+        await framework.stop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+});
+
+describe('a skip_reply beside a call of its step that failed', () => {
+  class LabModule implements Module {
+    readonly name = 'lab';
+    private readonly gates = new Map<string, () => void>();
+    async start(_ctx: ModuleContext): Promise<void> {}
+    async stop(): Promise<void> {}
+    getTools(): ToolDefinition[] {
+      const inputSchema: ToolDefinition['inputSchema'] = { type: 'object', properties: { fail: { type: 'boolean' }, delayMs: { type: 'number' }, hold: { type: 'string' } } };
+      return [
+        { name: 'lookup', description: 'Look something up.', inputSchema },
+        { name: 'send_file', description: 'Send a file.', inputSchema },
+      ];
+    }
+    async handleToolCall(call: ToolCall): Promise<ToolResult> {
+      const input = (call.input ?? {}) as { fail?: boolean; delayMs?: number; hold?: string };
+      if (input.delayMs) await new Promise((r) => setTimeout(r, input.delayMs));
+      if (input.hold) await new Promise<void>((r) => this.gates.set(input.hold!, r));
+      return input.fail ? { success: false, error: 'nothing found', isError: true } : { success: true, data: { found: 'it' } };
+    }
+    async onProcess(): Promise<Record<string, never>> { return {}; }
+    release(key: string): void { this.gates.get(key)?.(); }
+    releaseAll(): void { for (const open of this.gates.values()) open(); }
+    holding(key: string): boolean { return this.gates.has(key); }
+  }
+  const lab = () => new LabModule();
+  const lookup = (id: string, input: Record<string, unknown> = {}) => call(id, 'lab--lookup', input);
+  const sendFile = (id: string, input: Record<string, unknown> = {}) => call(id, 'lab--send_file', input);
+  const failed = (id: string) => sendFile(id, { fail: true });
+  const skip = (id: string, input: Record<string, unknown> = {}) => call(id, 'skip_reply', input);
+  const result = (id: string, content: string) => ({ type: 'tool_result', toolUseId: id, content }) as ContentBlock;
+  const endings = (h: Awaited<ReturnType<typeof harness>>): (() => number) => {
+    let ended = 0;
+    h.framework.onTrace((event) => { if (event.type === 'inference:turn_ended') ended++; });
+    return () => ended;
+  };
+  const refusal = (...tools: string[]) => {
+    const named = tools.length === 1 ? tools[0]! : `${tools.slice(0, -1).join(', ')} and ${tools.at(-1)!}`;
+    return `This skip_reply didn't run: ${named} failed in the same step, and ${tools.length === 1 ? 'its answer says' : 'their answers say'} why. ` +
+      'To end your turn, call skip_reply again, with wake_in_seconds again if you set a wake.';
+  };
+  const roundTaken = (h: Awaited<ReturnType<typeof harness>>, id: string): boolean =>
+    h.messages().some((m) => m.content.some((b) => b.type === 'tool_use' && (b as { id?: string }).id === id));
+  const answerOf = (h: Awaited<ReturnType<typeof harness>>, id: string): string | undefined => {
+    const block = h.messages().flatMap((m) => m.content)
+      .filter((b) => b.type === 'tool_result' && (b as { toolUseId?: string }).toolUseId === id).at(-1);
+    if (!block) return undefined;
+    const content = (block as { content?: unknown }).content;
+    return typeof content === 'string' ? content
+      : Array.isArray(content) ? content.map((b) => (b as { text?: string }).text ?? '').join('') : undefined;
+  };
+  const gateOf = (h: Awaited<ReturnType<typeof harness>>) => (h.framework as unknown as {
+    eventGate: { selfWakeTimers: Map<string, unknown>; getSleepState(): { until: number } | null };
+  }).eventGate;
+  const waitsOf = (h: Awaited<ReturnType<typeof harness>>) => h.framework as unknown as {
+    stepWaits: Map<string, unknown>;
+    releaseAgentRuntime(agent: unknown): void;
+  };
+  const answeredBeforeTheTurnEnds = (h: Awaited<ReturnType<typeof harness>>, id: string): boolean => {
+    const state = h.framework.getAgent('scout')!.state;
+    return state.status === 'waiting_for_tools' && state.completed.some((c) => c.id === id);
+  };
+  const lifecycle = (h: Awaited<ReturnType<typeof harness>>): (() => string[]) => {
+    const sent: ToolLifecycleParams[] = [];
+    const observer = {
+      id: 'observer', grant: new CapabilityGrant(new Set(['toolLifecycle.observe']), []), toolObserveFilter: null, transportEpoch: 0,
+      sendToolLifecycle: (p: ToolLifecycleParams) => { sent.push(p); },
+    };
+    (h.framework as unknown as { toolLifecycleEmitter: ToolLifecycleEmitter }).toolLifecycleEmitter = new ToolLifecycleEmitter({
+      observers: () => [observer as never], configFor: () => undefined, describe: () => ({ class: [] }),
+    });
+    return () => sent.map((p) => `${p.toolCallId.split('~')[0]}:${p.phase}`);
+  };
+
+  it("a send that fails beside skip_reply: skip_reply doesn't run, the model reads both answers, and a skip_reply alone then ends the turn", async () => {
+    const h = await harness({ sendTool: true });
+    await h.sendMode('error');
+    const ended = endings(h);
+    try {
+      await h.turn([
+        createMockResponse([unplacedSend('s1'), skip('k1')], 'tool_use'),
+        createMockResponse([skip('k2')], 'tool_use'),
+      ]);
+      assert.ok(roundTaken(h, 'k2'), 'the model was called again, with both answers');
+      const [send, skipped] = h.toolResults();
+      assert.match(send!, /Discord refused/, 'the send\'s own answer reached the model');
+      assert.equal(skipped, refusal('discord--send_message'));
+      assert.equal(ended(), 1, 'the second skip_reply ended the turn');
+      assert.deepEqual(h.publishes(), []);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a failed call that is no send changes nothing: skip_reply runs at once, and the turn ends', async () => {
+    const module = lab();
+    const h = await harness({ modules: [module] });
+    const ended = endings(h);
+    const phases = lifecycle(h);
+    try {
+      const before = h.membrane.calls.length;
+      const turn = h.turn([createMockResponse([lookup('q1', { fail: true, hold: 'h1' }), skip('k1')], 'tool_use')]);
+      await h.until(() => module.holding('h1') && phases().includes('k1:started'), 'skip_reply runs while the lookup still runs');
+      module.release('h1');
+      await turn;
+      assert.equal(h.membrane.calls.length - before, 1, 'one model call');
+      assert.equal(ended(), 1);
+      assert.ok(!(answerOf(h, 'k1') ?? '').startsWith("This skip_reply didn't run"), answerOf(h, 'k1'));
+    } finally {
+      module.releaseAll();
+      await h.close();
+    }
+  });
+
+  it('a send that the host refuses counts as failed; a refused call that is no send changes nothing', async () => {
+    const h = await harness({ modules: [lab()] });
+    try {
+      await h.turn([
+        createMockResponse([{ ...sendFile('l1'), unparseableInput: '{"fail": tr' } as ContentBlock, skip('k1')], 'tool_use'),
+        createMockResponse([skip('k2')], 'tool_use'),
+      ]);
+      assert.equal(h.toolResults()[1], refusal('lab--send_file'));
+      assert.ok(roundTaken(h, 'k2'));
+      const before = h.membrane.calls.length;
+      await h.turn([
+        createMockResponse([{ ...lookup('q1'), unparseableInput: '{"fail": tr' } as ContentBlock, skip('k3')], 'tool_use'),
+        createMockResponse([skip('k4')], 'tool_use'),
+      ]);
+      assert.equal(h.membrane.calls.length - before, 1, 'the refused lookup beside skip_reply: one model call, as today');
+      assert.ok(!(answerOf(h, 'k3') ?? '').startsWith("This skip_reply didn't run"), answerOf(h, 'k3'));
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("a drafts resend that fails is a send: skip_reply beside it is refused; a drafts list is no send", async () => {
+    const h = await harness({ modules: [lab()] });
+    try {
+      await h.turn([
+        createMockResponse([drafts('r1', { action: 'resend', draftIds: ['d-none'], destination: ROOM }), skip('k1')], 'tool_use'),
+        createMockResponse([skip('k2')], 'tool_use'),
+      ]);
+      assert.equal(answerOf(h, 'k1'), refusal('drafts'));
+      const before = h.membrane.calls.length;
+      await h.turn([createMockResponse([drafts('r2', { action: 'list' }), skip('k3')], 'tool_use')]);
+      assert.equal(h.membrane.calls.length - before, 1, 'a drafts list beside skip_reply: one model call, as today');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('beside a send that takes a while, skip_reply runs after it and ends the turn, with no added model call', async () => {
+    const module = lab();
+    const h = await harness({ modules: [module] });
+    const ended = endings(h);
+    const phases = lifecycle(h);
+    try {
+      const before = h.membrane.calls.length;
+      const turn = h.turn([createMockResponse([skip('k1'), sendFile('l1', { hold: 'h1' })], 'tool_use')]);
+      await h.until(() => module.holding('h1'), 'the send waits');
+      assert.ok(!phases().includes('k1:started'), `skip_reply waits while the send runs: ${phases().join(' ')}`);
+      module.release('h1');
+      await turn;
+      assert.equal(h.membrane.calls.length - before, 1, 'one model call');
+      assert.equal(ended(), 1);
+      const order = phases();
+      assert.ok(order.includes('l1:completed') && order.indexOf('k1:started') > order.indexOf('l1:completed'),
+        `skip_reply ran after the send it was called before: ${order.join(' ')}`);
+    } finally {
+      module.releaseAll();
+      await h.close();
+    }
+  });
+
+  it('beside a send that succeeds, the send goes out and skip_reply ends the turn, with no added model call', async () => {
+    const h = await harness({ sendTool: true });
+    const ended = endings(h);
+    try {
+      const before = h.membrane.calls.length;
+      await h.turn([createMockResponse([unplacedSend('s1'), skip('k1')], 'tool_use')]);
+      assert.equal(h.membrane.calls.length - before, 1, 'one model call');
+      assert.deepEqual(h.sends().map((s) => s.channelId), [GENERAL], 'the send went out');
+      assert.equal(ended(), 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('skip_reply alone ends the turn as it does today', async () => {
+    const h = await harness({ modules: [lab()] });
+    const ended = endings(h);
+    try {
+      const before = h.membrane.calls.length;
+      await h.turn([createMockResponse([skip('k1', { reason: 'nothing to add' })], 'tool_use')]);
+      assert.equal(h.membrane.calls.length - before, 1);
+      assert.equal(ended(), 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("a refused skip_reply arms no wake and doesn't keep the turn's end private: the next round's text is posted", async () => {
+    const h = await harness({ modules: [lab()], gate: true });
+    try {
+      await h.turn([
+        createMockResponse([failed('l1'), skip('k1', { wake_in_seconds: 60 })], 'tool_use'),
+        createMockResponse([text('Posted after all.')]),
+      ]);
+      assert.equal(h.toolResults()[1], refusal('lab--send_file'));
+      assert.deepEqual(h.publishes().map((p) => [p.channelId, p.text]), [[ROOM, 'Posted after all.']]);
+      assert.ok(!gateOf(h).selfWakeTimers.has('scout'), 'no self-wake is armed');
+    } finally {
+      await h.close();
+    }
+  });
+
+  for (const order of [['k1', 'l1', 'k2'], ['l1', 'k1', 'k2'], ['k1', 'k2', 'l1']]) {
+    it(`two skip_reply calls beside a failed call (${order.join(', ')}) both get the refusal, and the model is called again`, async () => {
+      const h = await harness({ modules: [lab()] });
+      const ended = endings(h);
+      try {
+        await h.turn([
+          createMockResponse(order.map((id) => (id === 'l1' ? failed(id) : skip(id))), 'tool_use'),
+          createMockResponse([skip('k3')], 'tool_use'),
+        ]);
+        const results = h.toolResults();
+        for (const id of ['k1', 'k2']) assert.equal(results[order.indexOf(id)], refusal('lab--send_file'), id);
+        assert.ok(roundTaken(h, 'k3'), 'the model was called again');
+        assert.equal(ended(), 1);
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
+  for (const order of [['l1', 'k1', 'z1'], ['z1', 'k1', 'l1'], ['k1', 'z1', 'l1']]) {
+    it(`beside a failed call and a sleep (${order.join(', ')}), skip_reply is refused and the sleep runs and ends the turn`, async () => {
+      const h = await harness({ modules: [lab()], gate: true });
+      const ended = endings(h);
+      try {
+        const before = h.membrane.calls.length;
+        await h.turn([
+          createMockResponse(order.map((id) => (id === 'l1' ? failed(id) : id === 'k1' ? skip(id) : call(id, 'sleep', { seconds: 60 }))), 'tool_use'),
+          createMockResponse([text('Never asked for.')]),
+        ]);
+        assert.equal(answerOf(h, 'k1'), refusal('lab--send_file'));
+        assert.ok(gateOf(h).getSleepState() !== null, 'the sleep ran');
+        assert.equal(ended(), 1);
+        assert.equal(h.membrane.calls.length - before, 1, 'the sleep ended the turn: the model was not called again');
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
+  it('it refuses one time in a turn: a second skip_reply beside a second failed call runs and ends the turn', async () => {
+    const h = await harness({ modules: [lab()] });
+    const ended = endings(h);
+    try {
+      await h.turn([
+        createMockResponse([failed('l1'), skip('k1')], 'tool_use'),
+        createMockResponse([failed('l2'), skip('k2')], 'tool_use'),
+        createMockResponse([skip('k3')], 'tool_use'),
+      ]);
+      assert.equal(answerOf(h, 'k1'), refusal('lab--send_file'));
+      assert.ok(roundTaken(h, 'k2'), 'the model was called again');
+      const second = answerOf(h, 'k2');
+      assert.ok(second !== undefined && !second.startsWith("This skip_reply didn't run"), second);
+      assert.ok(!roundTaken(h, 'k3'), 'the second skip_reply ended the turn');
+      assert.equal(ended(), 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('several failed calls are each named one time', async () => {
+    const h = await harness({ modules: [lab()], sendTool: true });
+    await h.sendMode('error');
+    try {
+      await h.turn([
+        createMockResponse([failed('l1'), unplacedSend('s1'), failed('l2'), skip('k1')], 'tool_use'),
+        createMockResponse([skip('k2')], 'tool_use'),
+      ]);
+      assert.equal(h.toolResults()[3], refusal('lab--send_file', 'discord--send_message'), 'each named one time, in the order of the calls');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('two failed calls of one tool: the tool is named one time, and the words speak of both answers', async () => {
+    const h = await harness({ modules: [lab()] });
+    try {
+      await h.turn([
+        createMockResponse([failed('l1'), failed('l2'), skip('k1')], 'tool_use'),
+        createMockResponse([skip('k2')], 'tool_use'),
+      ]);
+      assert.equal(answerOf(h, 'k1'), "This skip_reply didn't run: lab--send_file failed in the same step, and their answers say why. " +
+        'To end your turn, call skip_reply again, with wake_in_seconds again if you set a wake.');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a skip_reply waits for every send of its step, not only the first to answer', async () => {
+    const module = lab();
+    const h = await harness({ modules: [module] });
+    try {
+      const turn = h.turn([
+        createMockResponse([failed('l1'), sendFile('l2', { hold: 'h2' }), skip('k1')], 'tool_use'),
+        createMockResponse([skip('k2')], 'tool_use'),
+      ]);
+      await h.until(() => module.holding('h2') && answeredBeforeTheTurnEnds(h, 'l1'), 'l1 has answered, and l2 still runs');
+      assert.ok(!answeredBeforeTheTurnEnds(h, 'k1'), 'k1 waits while l2 runs');
+      module.release('h2');
+      await turn;
+      assert.equal(answerOf(h, 'k1'), refusal('lab--send_file'));
+    } finally {
+      module.releaseAll();
+      await h.close();
+    }
+  });
+
+  it("beside a send that succeeds, a skip_reply's wake is armed once the send answers", async () => {
+    const module = lab();
+    const h = await harness({ modules: [module], gate: true });
+    try {
+      const turn = h.turn([createMockResponse([sendFile('l1', { hold: 'h1' }), skip('k1', { wake_in_seconds: 60 })], 'tool_use')]);
+      await h.until(() => module.holding('h1'), 'the send waits');
+      assert.ok(!gateOf(h).selfWakeTimers.has('scout'), 'no wake while the send runs');
+      module.release('h1');
+      await turn;
+      assert.ok(gateOf(h).selfWakeTimers.has('scout'), 'the wake is armed once the send has answered');
+    } finally {
+      module.releaseAll();
+      await h.close();
+    }
+  });
+
+  it('the one refusal is per turn: the next turn refuses again', async () => {
+    const h = await harness({ modules: [lab()] });
+    try {
+      await h.turn([
+        createMockResponse([failed('l1'), skip('k1')], 'tool_use'),
+        createMockResponse([skip('k2')], 'tool_use'),
+      ]);
+      await h.turn([
+        createMockResponse([failed('l2'), skip('k3')], 'tool_use'),
+        createMockResponse([skip('k4')], 'tool_use'),
+      ]);
+      assert.equal(answerOf(h, 'k1'), refusal('lab--send_file'));
+      assert.equal(answerOf(h, 'k3'), refusal('lab--send_file'));
+      assert.ok(roundTaken(h, 'k4'), 'the model was called again in the second turn');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('a turn stopped while skip_reply waits runs nothing later: no wake is armed', async () => {
+    const module = lab();
+    const h = await harness({ modules: [module], gate: true });
+    let dropped = false;
+    h.framework.onTrace((event) => { if (event.type === 'tool:result_dropped' && event.callId === 'l1') dropped = true; });
+    try {
+      h.membrane.pushResponse(createMockResponse([sendFile('l1', { hold: 'h1' }), skip('k1', { wake_in_seconds: 60 })], 'tool_use'));
+      const before = h.membrane.calls.length;
+      h.command({ op: 'incoming', channelId: ROOM, messageId: 'in-stop', mode: 'addressed', text: 'message' });
+      await h.until(() => h.membrane.calls.length > before && module.holding('h1'), 'the send waits');
+      assert.ok(h.framework.abortInference('scout', 'test stop'), 'premise: the turn was stopped');
+      module.release('h1');
+      await h.until(() => dropped, "the send's late answer is dropped");
+      await h.framework.runUntilIdle();
+      assert.ok(!gateOf(h).selfWakeTimers.has('scout'), 'the skip_reply never ran: no self-wake is armed');
+      assert.ok(!waitsOf(h).stepWaits.has('scout'), "the stream's end dropped its step wait");
+    } finally {
+      module.releaseAll();
+      await h.close();
+    }
+  });
+
+  it("deregistering an agent while its skip_reply waits drops the agent's step wait", async () => {
+    const module = lab();
+    const h = await harness({ modules: [module] });
+    try {
+      h.membrane.pushResponse(createMockResponse([sendFile('l1', { hold: 'h1' }), skip('k1')], 'tool_use'));
+      h.command({ op: 'incoming', channelId: ROOM, messageId: 'in-release', mode: 'addressed', text: 'message' });
+      await h.until(() => module.holding('h1') && waitsOf(h).stepWaits.has('scout'), 'the skip_reply waits');
+      waitsOf(h).releaseAgentRuntime(h.framework.getAgent('scout'));
+      assert.ok(!waitsOf(h).stepWaits.has('scout'), 'no step wait is left');
+      module.release('h1');
+    } finally {
+      module.releaseAll();
+      await h.close();
+    }
+  });
+
+  it('a retried silent turn keeps the refusal it already used', async () => {
+    const h = await harness({ modules: [lab()], retries: 1 });
+    try {
+      breakAfterToolRound(h.membrane, 'error', {
+        beforeFailure: () => {
+          h.membrane.pushResponse(createMockResponse([failed('l2'), skip('k2')], 'tool_use'));
+          h.membrane.pushResponse(createMockResponse([skip('k3')], 'tool_use'));
+        },
+      });
+      await h.turn([createMockResponse([failed('l1'), skip('k1')], 'tool_use')], 'scout', 'silent');
+      assert.equal(answerOf(h, 'k1'), refusal('lab--send_file'), 'premise: the first step used the refusal');
+      assert.ok(roundTaken(h, 'k2'), 'premise: the retry ran');
+      const second = answerOf(h, 'k2');
+      assert.ok(second !== undefined && !second.startsWith("This skip_reply didn't run"), second);
+      assert.ok(!roundTaken(h, 'k3'), "the retry's skip_reply ended the turn");
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("a script's skip_reply runs at once: the rule holds only the model's own calls", async () => {
+    const module = lab();
+    const h = await harness({ modules: [module], codeExecution: true });
+    const ended = endings(h);
+    try {
+      const turn = h.turn([
+        createMockResponse([sendFile('l1', { fail: true, hold: 'h1' }), call('ce1', 'code_execution', { code: 'await tools.skip_reply({});' })], 'tool_use'),
+        createMockResponse([text('Never asked for.')]),
+      ]);
+      await h.until(() => module.holding('h1') && answeredBeforeTheTurnEnds(h, 'ce1'), "the script ends while the send still runs: its skip_reply didn't wait");
+      module.release('h1');
+      await turn;
+      assert.equal(ended(), 1);
+      assert.ok(!h.toolResults().some((r) => r.includes("This skip_reply didn't run")));
+    } finally {
+      module.releaseAll();
+      await h.close();
+    }
+  });
+
+  it("a skip_reply the host refuses for its arguments is answered at once and leaves the rule its refusal", async () => {
+    const module = lab();
+    const h = await harness({ modules: [module] });
+    const ended = endings(h);
+    try {
+      const turn = h.turn([
+        createMockResponse([sendFile('l1', { fail: true, hold: 'h1' }), skip('k1', { wake_in_seconds: 60 })], 'tool_use'),
+        createMockResponse([failed('l2'), skip('k2')], 'tool_use'),
+        createMockResponse([skip('k3')], 'tool_use'),
+      ]);
+      await h.until(() => module.holding('h1') && answeredBeforeTheTurnEnds(h, 'k1'), 'k1 is answered while the send still runs');
+      module.release('h1');
+      await turn;
+      const results = h.toolResults();
+      assert.match(results[1]!, /wake/, 'the wake refusal, as today');
+      assert.ok(!results[1]!.startsWith("This skip_reply didn't run"), results[1]);
+      assert.equal(results[3], refusal('lab--send_file'));
+      assert.ok(roundTaken(h, 'k3'));
+      assert.equal(ended(), 1);
+    } finally {
+      module.releaseAll();
+      await h.close();
+    }
+  });
+
+  describe("with sameRoundSkipReplyTextPolicy 'ask'", () => {
+    const asking = { agents: [{ name: 'scout', sameRoundSkipReplyTextPolicy: 'ask' as const }] };
+    it("held text and a failed call in one step give one refusal: the policy's words whole, and one sentence added", async () => {
+      const alone = await harness({ ...asking, modules: [lab()] });
+      let policyWords = '';
+      let aloneDraft = '';
+      try {
+        await alone.turn([
+          createMockResponse([text('Hello there.'), skip('k1')], 'tool_use'),
+          createMockResponse([skip('k2')], 'tool_use'),
+        ]);
+        policyWords = alone.toolResults()[0]!;
+        aloneDraft = alone.drafts().find((d) => d.text === 'Hello there.')!.id;
+      } finally {
+        await alone.close();
+      }
+      assert.ok(policyWords.startsWith('[drafts]') && policyWords.includes(aloneDraft), `premise: the policy alone refused: ${policyWords}`);
+      const h = await harness({ ...asking, modules: [lab()] });
+      const ended = endings(h);
+      try {
+        await h.turn([
+          createMockResponse([text('Hello there.'), failed('l1'), skip('k1')], 'tool_use'),
+          createMockResponse([text('Another note.'), failed('l2'), skip('k2')], 'tool_use'),
+          createMockResponse([skip('k3')], 'tool_use'),
+        ]);
+        const results = h.toolResults();
+        const held = h.drafts().find((d) => d.text === 'Hello there.')!;
+        assert.equal(results[1], `${policyWords.replaceAll(aloneDraft, held.id)} lab--send_file also failed in the same step, and its answer says why.`);
+        assert.ok(roundTaken(h, 'k2'), 'the model was called again');
+        const later = answerOf(h, 'k2');
+        assert.ok(later !== undefined && !later.includes("didn't run"), `no later skip_reply is refused: ${later}`);
+        assert.ok(!roundTaken(h, 'k3'));
+        assert.equal(ended(), 1);
+      } finally {
+        await h.close();
+      }
+    });
+
+    it("the policy's refusal in one step, then a failed call beside skip_reply in the next: the rule's refusal, and a third skip_reply runs", async () => {
+      const h = await harness({ ...asking, modules: [lab()] });
+      const ended = endings(h);
+      try {
+        await h.turn([
+          createMockResponse([text('Hello there.'), skip('k1')], 'tool_use'),
+          createMockResponse([failed('l2'), skip('k2')], 'tool_use'),
+          createMockResponse([skip('k3')], 'tool_use'),
+        ]);
+        const results = h.toolResults();
+        assert.ok(results[0]!.startsWith('[drafts]'), 'premise: the policy refused k1');
+        assert.equal(results[2], refusal('lab--send_file'));
+        assert.ok(roundTaken(h, 'k3'));
+        assert.equal(ended(), 1);
+      } finally {
+        await h.close();
+      }
+    });
+  });
+
+  it("native tool mode: text in the refused call's step stays private, and a later step's text is posted", async () => {
+    const h = await harness({ modules: [lab()] });
+    try {
+      await h.turn([
+        createMockResponse([text('Beside the refused skip.'), failed('l1'), skip('k1')], 'tool_use'),
+        createMockResponse([text('After it, posted.')]),
+      ]);
+      assert.deepEqual(h.publishes().map((p) => [p.channelId, p.text]), [[ROOM, 'After it, posted.']]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("XML tool mode: a failed call beside skip_reply refuses it, and plain text after the refusal is posted as in a turn without it", async () => {
+    const h = await harness({ modules: [lab()], xml: true });
+    try {
+      await h.turn([
+        createMockResponse([text('Beside the refused skip.'), failed('l1'), skip('k1')], 'tool_use'),
+        { ...createMockResponse([text('Beside the refused skip.'), failed('l1-reparsed'), skip('k1-reparsed'), result('l1-reparsed', 'nothing found'), result('k1-reparsed', refusal('lab--send_file')), text('After it, posted.')]), toolCalls: [] },
+      ]);
+      assert.equal(h.toolResults()[1], refusal('lab--send_file'));
+      assert.deepEqual(h.publishes().map((p) => [p.channelId, p.text]), [[ROOM, 'After it, posted.']]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  const sendToRoom = (id: string) => call(id, 'discord--send_message', { channelId: ROOM, text: 'an explicit note' });
+
+  it("native tool mode: a refusal gives back the silence from before it, so a send's silence still holds a later step's text", async () => {
+    const h = await harness({ agents: [{ name: 'scout', sendSilencing: true }], modules: [lab()], sendTool: true });
+    try {
+      await h.turn([
+        createMockResponse([sendToRoom('s1')], 'tool_use'),
+        createMockResponse([failed('l1'), skip('k1')], 'tool_use'),
+        createMockResponse([text('Held by the send.')]),
+      ]);
+      assert.equal(answerOf(h, 'k1'), refusal('lab--send_file'));
+      assert.deepEqual(h.sends().map((s) => s.channelId), [ROOM], 'premise: the send went out');
+      assert.deepEqual(h.publishes(), []);
+      assert.ok(h.drafts().some((d) => d.text === 'Held by the send.'), 'the send kept the text back as a draft');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("XML tool mode: a refusal gives back the silence from before it, so a send's silence still holds the trailing text", async () => {
+    const h = await harness({ agents: [{ name: 'scout', sendSilencing: true }], modules: [lab()], sendTool: true, xml: true });
+    try {
+      await h.turn([
+        createMockResponse([sendToRoom('s1')], 'tool_use'),
+        createMockResponse([failed('l1'), skip('k1')], 'tool_use'),
+        { ...createMockResponse([sendToRoom('s1-reparsed'), result('s1-reparsed', 'sent'), failed('l1-reparsed'), skip('k1-reparsed'), result('l1-reparsed', 'nothing found'), result('k1-reparsed', refusal('lab--send_file')), text('Held by the send.')]), toolCalls: [] },
+      ]);
+      assert.equal(answerOf(h, 'k1'), refusal('lab--send_file'));
+      assert.deepEqual(h.publishes(), []);
+      assert.ok(h.drafts().some((d) => d.text === 'Held by the send.'), 'the send kept the text back as a draft');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("XML tool mode with sameRoundSkipReplyTextPolicy 'ask': the refused call's round's text is held at the turn's end, and later text is posted", async () => {
+    const h = await harness({ agents: [{ name: 'scout', sameRoundSkipReplyTextPolicy: 'ask' }], modules: [lab()], xml: true });
+    try {
+      await h.turn([
+        createMockResponse([text('Beside the refused skip.'), failed('l1'), skip('k1')], 'tool_use'),
+        { ...createMockResponse([text('Beside the refused skip.'), failed('l1-reparsed'), skip('k1-reparsed'), result('l1-reparsed', 'nothing found'), result('k1-reparsed', refusal('lab--send_file')), text('After it, posted.')]), toolCalls: [] },
+      ]);
+      assert.equal(h.toolResults()[1], refusal('lab--send_file'));
+      assert.deepEqual(h.drafts().map((d) => [d.text, d.reason]), [['Beside the refused skip.', 'skip-reply']]);
+      assert.deepEqual(h.publishes().map((p) => [p.channelId, p.text]), [[ROOM, 'After it, posted.']]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('the refused call reports nothing to a tool-lifecycle observer, and the skip_reply that then runs reports started and completed', async () => {
+    const h = await harness({ modules: [lab()] });
+    const phases = lifecycle(h);
+    try {
+      await h.turn([
+        createMockResponse([failed('l1'), skip('k1')], 'tool_use'),
+        createMockResponse([skip('k2')], 'tool_use'),
+      ]);
+      const of = (id: string) => phases().filter((p) => p.startsWith(`${id}:`));
+      assert.deepEqual(of('k1'), [], 'the refused call reports nothing');
+      assert.deepEqual(of('k2'), ['k2:started', 'k2:completed']);
+    } finally {
+      await h.close();
     }
   });
 });

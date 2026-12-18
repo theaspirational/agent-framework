@@ -136,6 +136,18 @@ export interface AgentConfig {
   promptCaching?: boolean;
 
   /**
+   * Sent as the request's `floatingCacheMarker`: asks membrane to float a
+   * cache marker onto the later rounds of a native tool loop. `true` asks
+   * for it and `false` turns it off, either overriding the Membrane's
+   * `defaultFloatingCacheMarker`; left out, nothing is sent and membrane's
+   * default applies. Floats need prompt caching on; XML-mode requests and
+   * direct calls do not float. On kv-unified requests it needs membrane
+   * 0.10.0 or later. Placement is membrane's and the adapter's. See the
+   * README's "Floating cache marker for tool loops".
+   */
+  floatingCacheMarker?: boolean;
+
+  /**
    * A synthetic user message for a request whose formatted conversation
    * would otherwise begin with the assistant (e.g. chapterx's
    * `<cmd>cat untitled.txt</cmd>` CLI-sim scaffold). A non-empty value is
@@ -165,12 +177,18 @@ export interface AgentConfig {
    * the first such `skip_reply` of a turn, called by the model in a round
    * with verbatim content, is refused once with a result that names the
    * round's drafts and asks where they should go. Where the text would only
-   * have been held, the `skip_reply` runs. It acts only on rounds with verbatim
-   * content (membrane's `roundContent`). On the XML tool path nothing is
-   * refused and nothing is held, and the heartbeat notice still drops its
-   * clause, so a resident there is told its words are held when a
-   * `skip_reply` round's aren't. A derived agent and the subconscious don't
-   * take it from this agent.
+   * have been held, the policy doesn't refuse the `skip_reply`. The refusal acts only on rounds
+   * with verbatim content (membrane's `roundContent`). On the XML tool path,
+   * which gives none, the policy refuses no `skip_reply`, and what a
+   * `skip_reply` leaves unsent is held at the turn's end, from membrane's
+   * parse of the turn: where a `skip_reply` ends the turn, the text of every
+   * round of the stream it cancels (after a budget restart, the
+   * continuation's); at a natural end, the text of a round whose `skip_reply`
+   * was refused for its wake, refused because a send of its step failed,
+   * or cut off. A derived agent and the
+   * subconscious don't take it from this agent. The agent can change it for
+   * itself with `agent_settings` (`same_round_skip_reply_text_policy`); its
+   * choice persists.
    */
   sameRoundSkipReplyTextPolicy?: SameRoundSkipReplyTextPolicy;
   /**
@@ -297,12 +315,27 @@ export interface AgentConfig {
   /**
    * How to handle a model content-policy refusal (`stop_reason: refusal`).
    * When `autoRewind` is on, a refused turn triggers an automatic rewind: the
-   * framework redacts the triggering turn (the tool result or message that
-   * tripped the classifier), injects a metadata-only marker in its place (which
-   * carries none of the offending content, so it cannot itself re-trip), and
-   * re-runs — up to `maxRewinds` times before giving up. This keeps the agent
+   * framework sets aside the newest turn the refused request carried (or the
+   * stored result of a call it carried), a tool result with the call it is
+   * paired with where a pair is found (the call body right before it, or,
+   * on a presented window, one before a run of system notices when the pair
+   * is proven); otherwise the result goes alone and its call can stay, or,
+   * when the carried row is the call, the call goes alone and its result
+   * stays. On a presented window the originals stay in the raw record; a
+   * window that is still the record (legacy mode) removes them, and the
+   * notice says which. That isn't necessarily the content that tripped the
+   * classifier. The first rewind of an episode appends one notice at the tail
+   * of the context saying that earlier content was set aside, and later ones
+   * update that notice in place; it carries none of that content, so it cannot
+   * itself re-trip. The turn then re-runs, up to `maxRewinds` times before
+   * giving up. This keeps the agent
    * on its own model (no fallback-model substitution) while self-healing around
-   * a poison turn. Default: off (a refusal just surfaces a marker + reaction).
+   * a poison turn. Default: off (a refusal surfaces a marker and a built-in
+   * reaction unless a host has taken ownership through `getMainRefusalBridge()`;
+   * the marker is unaffected by ownership).
+   * A `reasoning_extraction` refusal no rewind takes also leaves the agent a
+   * note that its turn did not complete, one for a run of such turns (see
+   * AgentFramework.noteRefusedTurn), regardless of reaction ownership.
    */
   refusalHandling?: {
     /**
@@ -324,13 +357,14 @@ export interface AgentConfig {
      *
      * Retries are spent before the framework sees the refusal at all, so the
      * escalation order is: membrane retries -> autoRewind (if on) -> the
-     * refusal reaction, which therefore means "the border is close" rather
-     * than firing on every near-threshold flip.
+     * built-in refusal reaction (unless a host has taken ownership through
+     * `getMainRefusalBridge()`). The reaction therefore means "the border is
+     * close" rather than firing on every near-threshold flip.
      *
      * Native tool mode only — see the XML-mode warning in Membrane.
      */
     retries?: number;
-    /** Auto-rewind the triggering turn on refusal and retry. Default false. */
+    /** On refusal, set aside the newest turn the refused request carried (or the stored result of a call it carried, with that call, when that pair is found or proven; otherwise the call goes alone and the result stays) and retry. Default false. */
     autoRewind?: boolean;
     /** Max consecutive rewinds before giving up a turn. Default 3. */
     maxRewinds?: number;
@@ -555,6 +589,8 @@ export interface AgentRuntimeSettingsPatch {
   sameRoundThinkTextPolicy?: SameRoundThinkTextPolicy;
   /** Whether an explicit send silences plain speech aimed where it posted (AgentConfig.sendSilencing). */
   sendSilencing?: boolean;
+  /** What becomes of ordinary text in a round that calls `skip_reply` (AgentConfig.sameRoundSkipReplyTextPolicy). */
+  sameRoundSkipReplyTextPolicy?: SameRoundSkipReplyTextPolicy;
   /**
    * Apply a `contextBudgetTokens` DECREASE immediately instead of starting a
    * paced descent: the next compile plans straight at the new budget and the
@@ -589,6 +625,7 @@ export interface AgentRuntimeSettingsSnapshot {
   sameRoundThinkTextPolicy: SameRoundThinkTextPolicy;
   sameRoundThinkTextPolicySource: SameRoundThinkTextPolicySource;
   sendSilencing: boolean;
+  sameRoundSkipReplyTextPolicy: SameRoundSkipReplyTextPolicy;
   transition: 'stable' | 'converging' | 'blocked';
   transitionReason?: 'transition_pace_too_small' | 'protected_context_exceeds_target';
 }
@@ -720,13 +757,17 @@ export interface InferenceRequest {
    *  channel or a push, the onboarding wake included, and carries it onto a
    *  rewind's retry and `/unstick`'s run. If the turn it opens is refused,
    *  no rewind takes the refusal and the turn isn't an ephemeral run's, the
-   *  refusal reaction goes on that message (on a Discord channel). Left out for a wake that is for no
-   *  single message: a batch, the gate's included even when it holds one
-   *  message, and a module's wake; and left off a re-armed turn that speaks
-   *  in another channel than the message's. A start merged from wakes that
-   *  don't all answer the same message, in the same channel, answers none:
+   *  built-in refusal reaction goes on that message (on a Discord channel)
+   *  unless a host has taken ownership through `getMainRefusalBridge()`.
+   *  Left out for a wake that is for no single message: a batch, the gate's
+   *  included even when it holds one message, and a module's wake. Also left
+   *  off a re-armed turn that speaks in another channel than the message's.
+   *  A start merged from wakes that don't all answer the same message, in
+   *  the same channel, answers none:
    *  wakes for two messages, or a message's wake merged with one that
-   *  answers no message, such as a timer's or a reaction's. */
+   *  answers no message, such as a timer's or a reaction's. A merged start
+   *  released from a provider hold can recover its original answer even if
+   *  another wake folded into it during the hold would have made it ambiguous. */
   answersMessageId?: string;
   /** Host-owned: this wake's sole cause is these rows, a batched wake's
    *  writes (WakeProvenance.writes): the message of its own of each event
@@ -778,7 +819,9 @@ export interface InferenceRequest {
    * which copies its trigger), and on a merged batch whose causes include a
    * heartbeat's wake and name no channel; false on a merged batch with none,
    * so the batch's first request doesn't decide it. Unset, a wake is a
-   * heartbeat's when its `source` is `heartbeat`. Hosts don't set it.
+   * heartbeat's when its `source` is `heartbeat`. Hosts don't set it. In such a
+   * merged batch, a marker's wake that doesn't address the agent (`marker`)
+   * names no channel.
    */
   heartbeatTurn?: boolean;
   /**
@@ -786,7 +829,9 @@ export interface InferenceRequest {
    * reply-to-bot, DM — `chat:addressed` in MCPL RFC-001 terms). When a wake
    * batch spans several channels, an addressed channel outranks ambient
    * chatter for the turn's frozen speech locus: overheard conversation must
-   * not capture the agent's voice just by being newest.
+   * not capture the agent's voice just by being newest. A resident's wake
+   * from `channels/incoming` or `push/event` for a deletion or a removed
+   * reaction is never addressed, whatever its tags, since it asks nothing.
    */
   addressed?: boolean;
   /**
@@ -809,6 +854,23 @@ export interface InferenceRequest {
    * set on a coalesced render's wake, which may fold messages too.
    */
   systemNotice?: true;
+  /**
+   * Host-owned: true when the triggering message is a marker by its tags
+   * (isMarkerTagged). A marker is a reaction added or removed, an edit or a
+   * deletion of an existing message, or a `chat:system` notice. An edit
+   * isn't a marker when the host delivers it as the first version of its
+   * message that the agent sees. The mark says only what the message is,
+   * not whom it addresses. A marked wake that doesn't address the agent
+   * ranks last in its batch. It names the turn's channel only if no other
+   * request names one. If the batch holds a heartbeat's wake, the turn then
+   * has no channel. The wake keeps its `channelId` in every case. Only a
+   * wake from `channels/incoming` or `push/event` carries the mark. A
+   * conversation fork's wake from `channels/incoming`, a deferred batch's
+   * wake and the wake-onboarding wake carry none. A merged start carries the
+   * mark of the request that named its channel. A `chat:system` notice's
+   * wake from those two lanes names no channel (`systemNotice`).
+   */
+  marker?: true;
   /**
    * Who spoke the message that triggered this inference, as an adapter-
    * namespaced opaque id (`<serverId>:user:<authorId>`) — never a display
