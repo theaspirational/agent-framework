@@ -12,6 +12,1151 @@ Releases up to and including 0.7.3 predate this file; for their contents see
 
 ## Unreleased
 
+## 0.37.2 — 2026-12-10
+
+### Changed
+
+- **Hosts:** agent-framework now accepts `@animalabs/context-manager`
+  `^0.29.0 || ^0.30.0` (was `^0.29.0`). Beside a host's own context-manager
+  0.30.0 an install holds that one copy; before, npm nested a 0.29.0 under
+  agent-framework, and a check of a class failed for what the other copy
+  made. A host on 0.29.x stays there, and a fresh install with no
+  context-manager of its own gets 0.30.0. context-manager 0.30.0 declares the
+  membrane and chronicle ranges that 0.29.0 does, and adds no bracket opening
+  to an agent's context. Its own breaking change,
+  `CompressionQuarantineRecordView.recordedCategory` widening to
+  `string | null`, reaches a host that reads that view; this package doesn't.
+  context-manager's changelog for 0.30.0 lists the rest.
+
+## 0.37.1 — 2026-12-10
+
+### Fixed
+
+- The build no longer fails in the branch-move re-marking of held messages:
+  held edits and removals, which carry no tune-out metadata, are skipped
+  there instead of being read as held writes. 0.37.0 was tagged but never
+  published because of this.
+
+## 0.37.0 — 2026-12-10
+
+### Added
+
+- **Hosts:** Set `AgentConfig.floatingCacheMarker: true` to ask membrane to
+  float a cache marker onto later native tool rounds (on kv-unified requests,
+  membrane 0.10.0 or newer), or `false` to turn membrane's float off. Left out,
+  requests are unchanged.
+
+- An agent is now told when its reply judge keeps failing. The gate counts failures in a row in two ways. It counts them for each rule name, and a verdict for that rule sets that count to 0. It also keeps one count for the whole gate, which a verdict for any rule sets to 0. At a failed batch, when the rule's own count is 3 or more, the gate writes a `[Gate]` notice that names the rule. When only the gate's count is 3 or more, the notice names each rule of the gate's run of failures. Each notice gives the newest failure in the words that `gate_status` gives. It says what the batches do now: under `onError: "wake"` they are delivered with no judgement, and under `"skip"` they don't wake the agent. The row's kind is `gate-judge-failing`, and it carries `policyName`, the rule whose batch failed. Under `"wake"`, the gate writes the notice first, and then the batch wakes the agent. No notice wakes anybody.
+- The notice goes to the agents that the failing batch's row is stored for, as the gate finds them when the verdict comes. The gate asks the host which agents a write with that audience reaches (`readersOf` in the gate's options). A failed batch can reach nobody, because each of its events is held or names no recipient when the verdict comes. Such a batch writes no notice, and the next failure that reaches an agent writes it. A host that gives the gate no `readersOf` has each notice go to the agents that the batch names, or to every agent.
+- Each agent has one notice open at a time. While an agent's notice is open, another rule's failures write no notice for that agent. `gate_status` shows those failures. During one run of failures, the gate doesn't write a notice again, even where compression has folded it since.
+- At the judge's next verdict, a second notice, of kind `gate-judge-answers`, says that the judge answers again. It carries `policyName`, the rule whose verdict ended the notice. A rule's notice ends at that rule's verdict, and the gate's notice at any rule's verdict. The second notice goes to the agents that were told. A rule's notice ends with no second notice when the rule is removed or its behavior changes, and the gate's notice does so when each rule it names is. The rule's failures then leave the gate's count too.
+- A judgement counts only if, when it settles, a rule of its name has the judge that made it. So a call that was out when its rule changed or was removed counts for nothing, unless a rule of that name with the same judge is in force when it settles. A batch that is judged later with the old judge counts for nothing too.
+- A failing notice that can't be written is logged, and a later failure that reaches the agent tries again. If the gate can't write an "answers again" notice, it tries again at the judge's next verdict. The notices are kept in memory, so a host that starts anew can tell them again.
+- `wake_add_rule`'s description of `judge` says that the host tells the agent one time when the judge keeps failing.
+
+- Add the experimental `getMainRefusalBridge()` host hook for final main
+  refusals. Taking ownership disables the framework's built-in refusal reactions.
+
+### Changed
+
+- A reply judge's failures in a row are also counted for each rule name, and a verdict for another rule doesn't reset that count. When a rule's behavior changes, its count starts again from 0. While the gate's count is 3 or more, `gate_status` has one note, which names the rules of that run. A rule name with 3 or more failures of its own has a note of its own where the run's note doesn't name it. Before, the gate kept one count for all its rules. So a rule whose judge failed each time got no note while another rule's judge answered in between.
+- Where a reply judge is wired, `wake_add_rule`'s description of `judge` changes. So the tool definitions in an agent's requests change. A summariser's requests that declare the agent's tools change too. Where prompt caching is on, the cached prefixes of those requests are written again once, at the first request after the update.
+
+### Fixed
+
+- **A connected MCPL server that goes while no request is pending is no longer lost silently (#1042).** When its transport closes without this host asking, as when a stdio child crashes or is killed or a connection drops, stderr now gets one line at that moment: `MCPL server "ID" disconnected (code=…, signal=…, reason=…) with no request pending;` followed by `this host is reconnecting to it` or `this host won't reconnect to it, and the server is removed`. A close with requests pending logs its line as before, and a close this host asks for with nothing pending writes nothing.
+
+- A throw in the dispatch of a model's tool call no longer fails the turn (#259). The call gets a failed result instead: `NAME failed in the host: MESSAGE; it may have taken effect`. A handler can answer the call and then throw. The model then gets the handler's answer. The other calls of the response run, and the turn goes on. The throw now shows as a `tool:failed` trace with module `framework`, and not as `inference:failed` and `inference:exhausted`. So a monitor that counts only failed inferences no longer sees it, and the throw no longer adds to a streak of failed turns. A tool-lifecycle observer with access to the call gets `started` and then `failed`. These events are sent as best effort, as other lifecycle events are. A stderr line names the agent, the tool and the call's id.
+- The host now drops a tool result whose call id is not pending (#259). A warning names the agent and the call, and a `tool:result_dropped` trace is emitted. Before, `provideToolResult` threw "Unknown tool call" for it. The event loop logged that throw as "Error in event loop", and `runUntilIdle()` rejected with the turn still waiting. A handler that answers and then throws can cause such a result. A late result from an earlier round can cause one too.
+- `sleep` now refuses a sleep whose end is too late for a JavaScript date (#259). It keeps a margin of one day. The refused call changes nothing, and a sleep already in force stays. Before this fix, an end past the date range set the gate, and then the call threw. On the model's path, the turn then failed.
+
+- A branch move is `rollbackToMessage`, `switchBranch`, or a suppression's
+  fork. After a branch move, the host now reads each channel's lifecycle
+  decision from the new branch (#619). The host also reads each tune-out
+  from the new branch, as after a restart. Before, the host kept the old
+  branch's state until a restart. So after a rollback to before a tune-out,
+  that channel's messages were still held.
+  - After the move, each tune-out of the new branch runs with its timers, as
+    after a restart. It ends at once if its end time passed. A tune-out of
+    one channel also ends if its wake budget is spent. When the all-except
+    hold's budget is spent, the hold stays and its reader pauses, as after a
+    restart. The same tune-out on both branches keeps its running timers and
+    any pending wake.
+    On a host with no reader, the move releases the new branch's tune-outs,
+    as a restart does.
+  - Each registered channel gets its label and its default decision from the
+    new branch, as at registration. The legacy recipe policy's migration
+    runs on the new branch too. If the subscription policy opens a channel,
+    the agent gets a notice, as at registration.
+  - Some servers let the host open and close their channels. For such a
+    server, the host asks it to open or close each channel that doesn't
+    match the new branch. The move doesn't wait for the answer.
+  - A message can arrive while the move is under way, and a tune-out can
+    hold it. If the new branch also has a tune-out on that channel, the message
+    stays held. Otherwise the message now reaches the resident, but it
+    doesn't wake them.
+  - A move can fail to read the channel logs. The host then raises an ops
+    alert, `channel-logs-unread`, and the channels keep their decisions.
+    After such a failure, no tune-out holds a message until the logs are
+    read. Until then, `tune_out` and `cancel_tuneout` refuse. On every
+    channel, `channel_open`, `channel_close` and `channel_decline` refuse
+    too, and each one says why. A send or a reply into a closed channel
+    doesn't open it, but the words still go out. So the resident gets each
+    message that reaches the host, even from a channel they tuned out. But a
+    channel closed at its server stays closed until the next read. A switch
+    to the current branch reads the logs again, and so does any other move.
+    That read raises `channel-logs-unread-clear`.
+  - After a move, the subconscious now reads its standing notes from the new
+    branch.
+
+- In legacy mode, the poison-history breaker no longer sheds a row that the agent's view leaves out, or a `system_change` row, which is the host's. Such a row still goes in three cases: it is part of a stored message that the breaker sheds whole; it is in a tool result message that answers a call the failing request sent; or it is the tool call right before a tool result that the breaker sheds, which goes with that result as before. The rows that the view leaves out include a row that a tune-out holds from residents and a row that a suppress rule took. They also include another agent's stored context injection that isn't marked as a system row. Before, the breaker could remove such a row from the record after repeated inference failures, and count it as a turn set aside. The refusal rewind and a forced `/unstick` use the same shed, so they now pass over these rows in legacy mode too.
+- After a stream fails repeatedly, the poison-history breaker sheds only an exchange that the failing request sent. Before, it could remove a row that the request never sent, such as a row stored while the request was in flight. A tool result message that the request didn't send goes with a sent call only if one of its results names that call's id, and then the whole message goes. When the failing request sent nothing that the breaker may shed, it sheds nothing, and it logs that it has no eligible exchange to shed for this failure. When a request fails before its stream exists, the breaker still sheds the newest row that the agent is sent.
+
+- **A failed turn start's wait to retry no longer holds every other agent's turn and every queued event.** A turn's start can fail before its stream exists, at its compile or its stream setup, and the error policy can retry it. The policy's delay ran inside the scheduler's await. So no other agent's turn started, and no queued event was handled, until the retry had run. Now, when the scheduler begins a start that fails, its wait to retry runs beside the scheduler. When a stream's retry begins a start that fails, that wait stays inside the turn, as before. It holds no other agent. Gate deliveries that wait for every agent's turn to end, under debounce and judge rules, still wait for this one's, its wait to retry included. `runUntilIdle()` and `stop()` wait for a retry that is under way. A throw out of a retry that waits beside the scheduler now comes out at the scheduler's next pass, and not at the call that started the turn. It rejects `runUntilIdle()`, or the event loop writes it on its `Error in event loop:` line. If it comes while the framework stops, `stop()` writes it there, and after `stop()` has returned it is written at once. An agent removed during the wait gets one `inference:aborted`, with the reason "a retry waiting while the agent was replaced or removed is dropped before it sends anything", and stderr gets `[turn] NAME: the agent was removed in its wait to retry; the retry wasn't sent`. When `stop()` ends the wait, the reason is the stopping one. A compile that fails after its agent was replaced or removed reports no `inference:failed`, and the error policy isn't asked: the turn ends with one `inference:aborted` that says why. A turn that is dropped before it sends anything sends no such event if another agent has taken the name since the turn started. That agent may hold the name now, or it may have ended again.
+- **A turn whose agent ends while the turn waits to retry now ends at once, and not when the policy's delay runs out.** This covers `driveStream`'s wait and a failed start's wait. A delay can have no end, and the removed agent's turn then lasted until `stop()`. Now `stopAgent`, an ephemeral run's end and a fork's disposal wake the wait. The turn sends its one `inference:aborted` and its stderr line then, and a failed start's turn gives back its provider admission. A start that waited behind an auxiliary call starts nothing if its agent was replaced or removed during that wait, and gives back its admission.
+
+- Under `same_round_think_text_policy: private`, text an agent writes beside `think()` is now withheld on the fallback prose path too (XML tool mode, or a membrane without `roundContent`), as it already was in native rounds. That path routed the whole turn's prose at the end and never read the policy, so the reasoning the policy promises to keep private reached the channel. A round cut off at the output limit counts too, and so does one whose watched script (its code names a routing tool) hadn't returned when the turn ended, since it may have called `think`. Such a round, one that called `think` or whose script hadn't returned, asks for no `[speech-not-posted]` notice when its stream then fails or restarts, on a framework with no channels as on one with them, so the agent isn't asked to send those words again; when another round of the turn left its words unposted, the notice for those rounds says the words beside `think` stay private and to leave them out. In XML tool mode a round cut off before its last call's name is read whole is kept back where that name could still be `think` (`<invoke name="thi`, a name read whole before its tag closed, or a head cut inside its self-closing `/>`), or where no call was named and the cut came between tags: the policy errs only toward keeping words private. So does a round cut inside the opener's own name (`<f` to `<function_calls`, or the `antml:` form from `<a`) once an earlier round of the turn came on membrane's XML path, which declares it can't carry injected messages: a restart's or retry's first response included. A partial name that can't be `think`'s routes as before, and so does a stream's first response cut before its opener is whole: membrane reads a cut as inside a tool block only from the whole opener, and before any round of the turn nothing says it is on the XML path. Where the policy keeps a cut round's words back only because the cut left its next call undecided, not because the round called `think`, and the words would otherwise have been posted or held as drafts (locus, hybrid, locked or explicit routing, with channels, no refused call in the round but a `skip_reply` under `same_round_skip_reply_text_policy: ask`, which would have held them as drafts, in hybrid no `>>>skip_reply` keeping the turn private, and in explicit words other than a `>>skip_reply`'s), the cut's notice, or a line after its refused results, tells the agent those words weren't posted and that nothing keeps them to send later, so it can send what should go out again if the call wasn't `think` (under explicit routing, with its `>>` destination). Under explicit routing, words that are only `{{unsent}}` aren't the agent's own (there it stands for a bounced draft) and ask for no such line; elsewhere it would be posted as written, so it counts as words. The round is found by its place, as a refused `skip_reply`'s is, so a silencing send's hold on the turn's prose leaves it out: it isn't drafted. Nor is it under `same_round_skip_reply_text_policy: ask`, whether the turn ends on its own or a `skip_reply` ends it: the words beside a private `think` are never offered back as drafts to resend. Within one stream, the delivery receipt counts it as the native path does (a context-budget restart doesn't carry the count yet, as in #1004): outside explicit routing, as kept private where a send or `skip_reply` has silenced the turn by the end of its round, and otherwise not at all; under `proseRouting: disabled`, as kept in the transcript; and under explicit routing there is no such receipt. A turn a tool ends counts them only where a `skip_reply` ends it under `same_round_skip_reply_text_policy: ask`; otherwise (another policy, `sleep`, or any other turn-ending tool) its fallback receipt counts none of the turn's prose, as on `main` (#1004's family). A round kept back because its watched script hadn't returned counts as suppressed, whatever the routing, as the native path's hold counts it. A native stream whose first response is cut off before any round reached the host has no round content yet, so it takes this path too: where the turn was already silenced (a send carried across a context-budget restart, say), its receipt now counts the cut round's words as kept private, where it counted none. The policy's texts (the `think` tool's description and `agent_settings`'s schema) are unchanged and still say "native", which now says less than the fallback path does, so no agent's tool definitions or prompt cache change (#296).
+
+- Main-turn refusal alerts omit the category in their structured data when
+  the provider supplied none. Refusal statistics and reactions still use the
+  existing fallback.
+
+- **Modules:** during a store surgery (`switchBranch`, `rollbackToMessage`,
+  `suppressMessages`), a module's edits and removals now wait in memory with
+  its writes, in the order they came, and the release applies them on the
+  branch that the move lands on. Before, they changed the branch that the
+  move was leaving. So a rollback lost them, and a removal of the
+  rollback's target made the rollback fail. At the release, a change is
+  skipped if the branch that the move lands on doesn't hold its row, as for
+  a row after a rollback's target. The branch that the move left keeps that
+  row as it was. Before, such a change reached that branch if it came
+  before the move switched branches. Where the move leaves the
+  delivery agent's context manager refusing its work, the release keeps the
+  change for the agent's recovery instead. A module's edits and removals
+  also wait while that context manager refuses its work, as its writes
+  already did, and the agent's recovery applies them. Until then, the
+  module's `getMessage` and `queryMessages` show the changes that wait, and
+  its `findMessageByExternalId` keeps a removed row's entry. A malformed
+  edit, an edit of a shard, and a change of a row that the store doesn't
+  hold still throw at once. Two kinds of change no longer throw at the
+  module during a hold. One is an edit that the store refuses at the
+  release, such as one that would split a tool pair. The other is a change
+  of a row that an earlier change in the same hold removed, such as a
+  second removal of one row. The release logs each, and where the store
+  threw, a `store-held-lost` alert tells the operator.
+
+- The semantic index can now tag a message without channel metadata when
+  all text retained by the index's character limit comes from sends to one
+  known destination. Recognized Zulip stream sends use `zulip:<to>` as
+  written; explicit single-user Zulip DMs and publishes with a Zulip-shaped
+  channel ID are also recognized. Items that include ordinary text or
+  private prose, or have distinct or unresolved send destinations, remain
+  untagged. The tag describes the requested destination, not delivery.
+  Semantic search rechecks the current channel tag when returning message
+  hits. There is no automatic backfill: ordinary sync only walks forward
+  from the message watermark minus the configured overlap (10 minutes by
+  default), apart from queued edits or removals. To reindex older history
+  on the active branch, configure a fresh semantic index namespace and let
+  sync catch up from the beginning.
+
+- Fail uncancelled streams that end without a terminal event, preserve the failure reason for operator traces and, when the turn got partway, the next turn's failure note, release streaming state, and allow the next nudge to start an inference. (#907) This applies when the stream iterator closes; a contentless stream kept open by JSON ping events remains outside this fix (#980).
+
+## 0.36.0 — 2026-11-28
+
+### Breaking
+
+- **Hosts:** agent-framework now depends on `@animalabs/context-manager`
+  `^0.29.0` (was `^0.28.0`), and accepts `@animalabs/chronicle`
+  `^0.6.0 || ^0.7.0 || ^0.8.0` (was `^0.6.0 || ^0.7.0`), the range that
+  context-manager 0.29.0 declares. So an install beside a host's own chronicle
+  0.8.0 holds that one chronicle. Before, it nested a 0.7 under
+  agent-framework and context-manager.
+  - **Who needs to act:** a host that depends on context-manager itself; a
+    host that previews a context, reads one through the API, runs a gate reply
+    judge or spawns conversation forks, under the autobiographical strategy; a
+    host that subclasses `AutobiographicalStrategy`; and a host with no
+    chronicle of its own, or one whose framework opens its store by path.
+  - **Migration:** take context-manager `^0.29.0` too. Beside a 0.28.x of its
+    own, an install holds two copies of context-manager. Then a check of a
+    class fails for what the other copy made. The framework refuses a
+    `PassthroughStrategy` with `subconscious.reader: 'forks'` and no
+    `strategyFactory`. And `previewContextSettings` throws for a non-adaptive
+    `AutobiographicalStrategy` whose select fits the budget, where it would
+    give null. A host that declares chronicle may stay on 0.6 or 0.7, or move
+    to 0.8. A lockfile's 0.6 or 0.7 is still admitted. A caller of
+    `previewActivation` in the same process catches context-manager's
+    `OverBudgetError`, by its class or, across two copies, by
+    `error.name === 'OverBudgetError'`, or asks `previewContextSettings`
+    whether the agent's budget fits. An API or MCP client gets the refusal's
+    message as an error, and `lastVisible` gives null.
+  - **When the framework's chronicle becomes 0.8.0:** on a fresh install, a
+    host with no chronicle of its own gets 0.8.0, where it got 0.7. Where the
+    framework opens the store by its path (`storePath`,
+    `agent-framework-recover`), a host on chronicle 0.8.0 whose install shares
+    that chronicle now opens it with 0.8.0. Before, the framework used its
+    nested 0.7. Where a lockfile keeps that nested 0.7, the framework still
+    opens with it. chronicle 0.8.0
+    opens and reads a store that 0.6 or 0.7 wrote. On disk it adds only saved
+    length checks in `state.bin`, which 0.6 and 0.7 don't read, so they still
+    open a store that 0.8.0 wrote. chronicle 0.8.0's breaking changes reach a
+    host through this package: an open fsyncs the log before it returns, and
+    refuses a used store that has lost its log; a write first retries a failed
+    fsync of the log; and a branch call whose checkpoint fails undoes its
+    change. This package matches two chronicle messages,
+    `State already exists` and the OS error at the end of an `IO error: `
+    message, and chronicle 0.8.0 changes neither.
+  - **What changes for a preview:** in context-manager 0.29.0, a dry compile
+    meets the adaptive plan check that a committing compile meets. So under
+    the autobiographical strategy, a preview refuses a fold plan that doesn't
+    fit, with `OverBudgetError`. The refusal names the plan's tokens and the
+    budget. Before, such a plan passed when the context that it emitted fit.
+    These meet that refusal now:
+    - `previewActivation`;
+    - the API's `message.list` and `agent.context`, and the MCP tools
+      `agent_list_messages` and `agent_context`, which answer with the
+      refusal's message as an error;
+    - the seed of a conversation fork from its template, so the fork isn't
+      made;
+    - a gate's reply judge, which counts it as a failure of the judge and then
+      acts as its `onError` says;
+    - the preview after `hide`, `undo`, `rollbackToMessage` and
+      `suppressMessages`, which then gives `lastVisible` as null;
+    - `previewContextSettings` with `render`, which on a final refusal gives
+      `fits: false` with no `entries` or `stats`.
+  - **A refused preview doesn't show that a turn fails:** a turn's compile can
+    unpin its inputs, or fall back after a boot, and a preview does neither.
+  - **context-manager's other changes that reach a host:** its adaptive
+    plan-check refusal now opens with `Adaptive plan check (`, where it said
+    "Adaptive picker exhausted" or "still exceed". `AutobiographicalStrategy`,
+    which this package exports, reserves two protected hook names,
+    `getCompressionOpening` and `getSourceMergeInstruction`. context-manager's
+    changelog for 0.29.0 lists the rest.
+
+### Added
+
+- **Two stderr lines for a headless host.** A deadline expiry can cut a call that the error policy then retries. The expiry can be a progress bound's cut, or a deadline that membrane reports. Before the wait, the cut now writes `[inference-timeout] agent=NAME stream cut after 150212ms; retry scheduled in 1000ms (2 of 2): REASON`. The reason stays on one line, and it holds the words of the resident's own failure note. The line says that a retry is scheduled, not that it was sent. A caller's stop during that wait writes `[turn] NAME: a stop ended the turn in its wait to retry; the retry wasn't sent: REASON`, and one during the tool-result guard's wait writes a line of the same kind. A caller's stop can cancel a live stream, through `abortInference()` or `Agent.cancelStream()`. Such a stop now writes `[turn] NAME: a stop cancelled the turn's stream after 12034ms; the turn ends there: REASON`. The caller's reason ends the line, in quotes when it is more than one plain word, and it isn't redacted. Traces, notes, the inference log, `failures.log` and the retry rules don't change. A host that prints these traces itself may show two messages for one event. connectome-host's piped mode is such a host.
+
+- A turn whose last call the provider refused as `reasoning_extraction`,
+  and which no rewind took, now leaves the agent a note in its own context:
+  `[inference-failed] Your previous turn did not complete: the provider API
+  refused its last call.` Until now such a turn left the agent nothing: the
+  reaction on the message it answered never reaches its context. The note
+  names no category and carries none of the provider's text; the category
+  is in the row's metadata (`kind: 'inference-refused'`). A run of such
+  turns shares one note: while the provider has answered no call of the
+  agent's since, each further refused turn updates that row in place
+  (`… The 2 turns after it ended the same way.`) rather than adding one.
+  Once a call is answered, a round's or a turn's last, the note stays as
+  written, and the next refused turn starts a new one. A turn that ended
+  another way in between (a failure, a stop, or a refusal of another
+  category) ends the run too, so the turns a note counts are the ones right after it. The
+  run is kept in memory: after a restart, or once the note has left the
+  agent's window (an undo takes it out), the next refused turn starts a new
+  note. The note starts no inference: the agent reads it at its next turn.
+  `SUPPRESS_INFERENCE_FAILED_MARKER=1` leaves it out. A refusal of another
+  category writes no note, as before.
+
+### Changed
+
+- The rewind marker now reads "The N earlier turn(s) were set aside after
+  requests couldn't be completed", where it read "The N most recent
+  turn(s) were set aside because the requests that carried them couldn't
+  be completed": the shed passes over notices and rows a request didn't
+  carry, so what it set aside isn't always the newest, nor always all on
+  the failed request. It still opens "[turns-set-aside] The ", so a reader
+  matching that prefix still finds it. It also no longer says the
+  originals always remain in the raw record: it says they remain there
+  after a rewind on a presented window (the default), and that they were
+  removed from it after one on a window that is still the record (legacy
+  mode), as it did before. The tag and the metadata are unchanged.
+
+- When a turn fails or a caller stops it, the turn now reports where its
+  live speech went. Its note lists each channel that received that speech.
+  These notes are `[inference-failed]` and `[turn-interrupted]`. The list
+  takes the same form as a `[delivered]` line. Some listed channels may be
+  ones that the agent closed or declined. For each of those, the note also
+  says that the channel stays closed, as a `[delivered]` line does. Before,
+  these notes said only that the speech was handed on for delivery (#841).
+  The list holds only deliveries confirmed before the turn ended, so speech
+  that was held, refused or still being routed is not in it. A host can
+  turn off the failure note, which removes this list too.
+
+- `history--extract` still returns structured text, tool arguments and results in raw mode, but leaves out private thinking blocks, including in older extracts recognized by name or stored call ID even across page boundaries or duplicate IDs. If an older extract was cut inside a nested result string, the body is withheld when both the nested result's origin and a private block marker remain recognizable. The stored conversation is unchanged.
+  Its updated tool description changes prompt bytes and can cause a prompt-cache miss on upgrade for agents offered the tool, even if they never call it.
+  Raw extracts check the body shape (or private markers in a malformed body) and current page before reading stored call provenance. If still needed, the lookup searches backwards from the page first, then forwards on a miss, stopping once it finds the call and sharing progress with nested extracts. Missing or distant calls may still require a long scan.
+  In a cut extract, any block-level payload key after a private block type is a marker, regardless of its value. A cut in `data` before the block's `redacted_thinking` type is visible remains undetectable.
+
+- `inference:held`'s `heldRequests` now counts the wakes that a hold takes
+  back, so it can be more than 1. `healthSnapshot()`'s
+  `budgetHold.heldRequests` and `getHostModeStatus().gatedRequests` count
+  those wakes too.
+
+- An over-long tool result now keeps its tail as well as its head: 60% of the inline cap at the start and the rest at the end, an end that splits a line moved to a line break that lies within half its share, with the truncation notice between them naming the characters it elides (`chars H to E of M elided here`). Where a spill file holds the whole result, the notice's `workspace--read` starts at H, and reading on with `nextOffsetChars` until it is null or at least E returns the elided characters, the last page possibly running on into the tail; where the spill write fails or no mount can hold the file, the notice says the middle was not retained. The same cut applies to the live copy of a text block beside an image, whose notice names the elided characters by their offsets in the result's text, to the copies made with no file (`truncateForHistory`), and to the fields a withheld result keeps (`[cut: chars H to E of these fields' N elided here; …]`). Under a reader's bound, head and tail shrink together. A script's wake message past the cap is cut the same way. Results stored before this keep the shape they were stored in.
+- Image slots the live copy showed in the elided middle are re-appended after the notice, before the tail, under a note that now says they were in the elided middle; slots in the head or tail stay where they are, so `save_recent_image` counts what the resident saw. The notices' old wording (`showing H of M chars`, `original was N chars`, `fell past the cut`) is gone.
+
+### Fixed
+
+- One agent's failed start no longer drops the requests of the agents behind it
+  (#620). A scheduler pass takes up agents one at a time. When one agent's start
+  threw, the pass dropped the requests of the agents it hadn't reached yet, and
+  traced nothing. Those agents then lost their wakes and turn continuations until
+  something new woke them. Now those requests go back to the front of the queue,
+  and the next pass takes them up. The caller still gets the error, so a direct
+  `runUntilIdle()` rejects, and the requests wait for its next call. The requests
+  that were merged into the failed start aren't queued again. If a stop drops a
+  continuation during the pass, it stays dropped. If the fault is shared, such as
+  a full disk, each of the next starts can fail the same way, with its own error.
+
+- A rewind on a presented window (the default) no longer leaves a tool call
+  without its result when system notices sit between them (#737), when the
+  pair is proven. The refusal rewind, `/unstick` and the inference-failure
+  quarantine took the result alone, and membrane answered the left call
+  with a synthesized `[pending]` result on the next request. The shed now
+  takes the call body with the result body in one retraction, as an undone
+  turn's, and leaves the notices in the window, when: only system notices
+  sit between them (none of them a rewind marker, a host
+  change (`system_change`) or a tool block); the call body holds no results and
+  the result body no calls (either can also hold text or thinking); their
+  tool IDs are the same set, each a nonblank string that appears once in
+  its body; both bodies are in the agent's own record, not only presented
+  from another slot's (a persistent subconscious's view of its primary,
+  whose record isn't checked); no other call or result in the agent's
+  record or window uses any of those IDs; and every row of both carries the same owner stamp and
+  the same audience stamp. A row with no owner stamp (one stored before
+  stamps, or a module's write, which is stamped with an audience only) has
+  an unknown writer and proves no pair. A result body right after a call
+  body pairs with it as before, whatever its IDs or stamps. Any other
+  shape across notices sheds as before: the result alone, which can
+  still leave its call, or, when the request carried the call and not
+  its result, the call alone, which leaves the result.
+  On a presented window the record keeps every row, as before. A window
+  that is still the record (legacy mode: after a failed write-down, or
+  when a strategy couldn't follow a branch move) sheds as before, does
+  not look across notices, and removes the shed rows from the record.
+
+- **Hosts whose MCPL servers send coalesced events or channel messages:** on
+  chronicle 0.8.0, a producer's retry of an acceptance can succeed on the same
+  open store after a failed fsync of the store's log. Before the acceptance's
+  write or its commit (`store.sync()`) goes on, chronicle 0.8.0 writes the
+  records since the last good fsync again, and fsyncs. On chronicle 0.6 and
+  0.7, each later commit on that store fails until the store is opened again,
+  so the retry can't succeed.
+
+- A failed turn could leave its agent counted as streaming. This happened when a stream failed and its retry ended before it had a stream, for a policy retry or a tool-result guard retry. The retry ended that way in four cases: its compile failed, its compile was refused for budget, it was held for budget, or its call failed before its stream started. `runUntilIdle()` did not settle until a later turn ended. `healthSnapshot()` listed the agent as streaming, and a closing conversation agent was not disposed. `undoLastTurn()` treated a retry held for budget as a live turn and refused to undo it. After a retry gave up, a new message stayed out of the agent's window until the agent's next turn. A stream's frame now clears its entries when it ends.
+- A guard retry or a budget restart can give up before it has a stream. The tool-result guard then stayed in recovery, and the turn's held batch stayed pending. The next turn's tokens were held back until it completed, and a refusal in that turn counted as the guard's own. Now the guard's recovery and the held batch end with the turn.
+
+- Reactions, edits and deletions that don't address the agent no longer
+  move a turn's plain speech away from a message in another channel
+  (#189). Before, such a marker could choose the turn's channel when it
+  was the newest request and nothing in the batch addressed the agent.
+  Now the other requests in the batch come first, an autoContinue wake's
+  channel included. Such a marker chooses the channel only if no other
+  request names one and the batch holds no heartbeat's wake. With a
+  heartbeat's wake, the turn is a heartbeat's turn and has no channel,
+  so its plain words stay a draft and aren't published in the marker's
+  channel. When a marker is the only request, it still chooses the
+  channel. A deletion or a removed reaction never addresses the agent
+  here, even when its server gives it an addressing tag, as zulip_mcp
+  gives a deletion its message's. An edit that addresses the agent still
+  ranks as an addressed message. An edit still counts as a message when
+  the host knows that it is the first version of that message that the
+  agent sees. The wake of a deferred batch, and the one-time
+  wake-onboarding wake, take no part: they name their channel as before.
+  `InferenceRequest` gains an optional `marker` field.
+
+- In a tuned-out channel, a held line's `channels/acknowledge` request
+  now names the id that the server gave as the message's, and the host
+  sends none where it has no such id (#476). A held reaction, deletion
+  or `chat:system` notice gets none. On the push lane the request names
+  `origin.messageId`, where before it named the event's id, and a push
+  without one gets none. On the channel lane, the host sometimes knows a
+  message only by its event's id, and such a message gets none. An edit
+  gets a request only when its id is its message's id. On the channel
+  lane that holds for an edit that the server sends with `coalesce`
+  (MCPL SPEC §20.3.1). On either lane it holds for an edit that the host
+  delivers as the agent's first view of its message. Other edits get
+  none, such as zulip_mcp's `edit:77:…` lines. A held message still gets
+  its request. The reader's wake is unchanged, and #476 stays open for
+  it.
+
+- A turn that waits for compression can be released and then refused again.
+  It now keeps the wakes that joined its wait, and any other wakes that its
+  released start took in. Before, its start held those wakes as its own, so
+  a surgery that dropped the turn, or `abortInference()`, ended them too,
+  and they never ran. Now they go back to the queue, as 0.34.0 promised. The
+  same holds when a stop reaches the released start before it sends
+  anything, when that start fails and its retry is refused, and when a
+  provider hold keeps its retry. The turn that waits again is the released
+  one. A wake that a surgery removes takes its channel with it. A withdrawal
+  reaches a joined wake while it waits beside the turn, unless the released
+  start rendered its batch. If the released start rendered all of a joined
+  wake's deferred batch for this agent, that wake reads the stored render
+  once the turn is dropped, unless a surgery removed the render too. A start
+  that merged two released turns, or a released turn and a continuation,
+  still ends its joined wakes with the turn. If the released start moved
+  where the turn's speech lands, the move and its notice stay.
+
+- When the output limit (`max_tokens`) cuts a reply in plain prose, the
+  agent now gets a note after the reply: "[output-limit] The output limit
+  was reached in the response just before this note. The rest was not
+  generated." Only a turn that the framework drives writes the note. The
+  agent reads the note at its next turn. Before, nothing set such a reply
+  apart. A cut tool call still gets its own notice instead. The reply is
+  stored and routed as before (part of #135). The caller of an ephemeral
+  run still gets the cut text as `speech`, with no mark, since the note
+  stays in the run's own context. `Agent.runInferenceWithInjections()`
+  writes no note, and its caller gets the stop reason. Supplied text that
+  opens with `[output-limit` is now marked, as for any other notice tag.
+
+- **A turn whose agent ends while the turn waits to retry no longer retries under the agent's name.** This covers an ephemeral run that ends, `stopAgent`, and a fork's disposal, during `driveStream`'s wait. Before, each retry emitted `inference:started`, and `inference:failed` with `Unknown agent: <name>`. It asked the error policy again with that error, and it ended in `inference:exhausted` and an `[inference-failed]` line, for an agent that was gone. Now the turn ends when its wait runs out, with one `inference:aborted` whose reason is "a retry waiting while the agent was replaced or removed is dropped before it sends anything". A `stop()` during the wait still ends it at once, with the reason that the framework was stopping. The event isn't sent if another agent has taken the name since the turn started. That agent may hold the name now. It may also have ended again, as a job that `resumeAgent` brought back can. A host's state for that agent is then left alone. As for any dropped turn, none is sent while another turn holds the agent's name.
+
+- **Event coalescing:** during a store surgery, or while an agent's context
+  manager refuses its work, the host keeps new writes in memory. It now
+  counts a coalesced occurrence in memory as unread. A later occurrence of
+  its subject replaces it, and a retraction withdraws it. The host then
+  takes it out of memory, and stores nothing of it. Before, the host counted
+  such an occurrence as read. So an update was appended after it. And a
+  retraction didn't withdraw it: the release stored it, and then the
+  retraction's notice. An earlier try may have stored a write already. Such
+  a write still counts as read while it is in memory.
+- **Writes kept in memory:** the release now fills each write's placement,
+  as a store outside a hold does. The placement names the row of the write,
+  and says if that row is out of its agent's window. So after the release, a
+  retraction or a replacement reaches the stored occurrence while no request
+  has read it, as for any stored occurrence. The event gate's batched
+  wakes use the same placements. After the release, a reply judge can count
+  such a write as answered. And `upcomingWakes` no longer says that a
+  debounced batch will certainly wake its agent where each of its events is
+  such a write placed for that agent.
+- **Wakes of a withdrawn write:** a wake whose only cause is a write kept
+  in memory now starts no turn once that write is withdrawn. Such a wake is
+  a debounced gate batch whose every message is kept, or a wake to read a
+  render that is kept. Before, the wake started a turn after the release,
+  and that turn read nothing of the write. A batch with a message still to
+  read wakes for it. Where each event of a debounced batch is such a
+  withdrawn write, `upcomingWakes` no longer says that the batch will
+  certainly wake its agent.
+
+- **A turn's end stops typing at its own server and channel, and no longer everywhere.** The end of a turn used to stop the typing indicator in every channel of the process, whether the turn completed, failed, was stopped or was dropped. So it ended another agent's indicator, a resident's indicator during a subagent's run, and an indicator that a host started through `framework.channels`. Now an indicator at another address keeps typing. A failed stream that the error policy retries no longer stops the retry's indicator, and the retry's own end stops it. Some ends stopped no indicator, and the next turn's end, anywhere in the process, stopped it instead. Each of these now stops the turn's own indicator. They are a continuation that fails to start, such as at its checkpoint write, and an agent's removal or an ephemeral run's end while its turn is open. That holds also when the turn's stream never answers its cancel. An agent that takes over a name keeps its indicator at the same address when the old agent's last stream ends, or when the old agent's start is dropped. When a removed agent's stream ends late, it sends no second stop. A host that starts typing through `framework.channels` stops that typing itself. The framework's `stop()` now sends a stop to each indicator that is still running, where its server still holds the typing grant. It used to clear them without one. A turn that types at the same address as a host still stops that indicator at the turn's end. The registry keeps one indicator per address, with no owner, so two typers at one address still share it, and the first stop ends it for both. `ChannelRegistry.stopTyping()` with no channel still stops every channel. A host's own module can still stop an indicator at any agent's stream end, as connectome-host's activity module does. An address that its server removes and registers again is the same address, so an old turn's stop still reaches a new indicator there.
+
+## 0.35.4 — 2026-11-24
+
+### Added
+
+- An agent now gets a notice about an MCPL server that holds no grant. The server holds none because its policy exchange ended without one. The host refuses its pushes and its other privileged messages. At the first such refusal, the framework writes a `[no-grant]` notice into the agent's context, which wakes nobody. The row's kind is `mcpl-no-grant`, and it carries `serverId`. The notice names the server and the refused method, and says why the server holds no grant.
+- A policy exchange ends without a grant in these ways:
+  - the server doesn't answer its first policy Request;
+  - the server answers its first policy Request with an error;
+  - the server refuses the policy, at its first exchange or after a manifest change;
+  - the server declares no MCPL;
+  - the host can't send the first policy Request on a live connection;
+  - the host's own policy step throws, and the connection stays live;
+  - after a manifest change, the policy Request fails in one of the ways above, or the host's own step throws, and the grant left in force admits none of the messages that need a capability.
+- Where the first policy Request got no answer or an error answer, the notice uses the MCPL version that the server declares in its handshake. A version before 0.5 is given as the reason, since such a server doesn't take that request. A version of 0.5 or later gives no such reason. Where the host can't read a version, the notice names an old server as one possible cause. No text from the server goes into the notice.
+- The notice comes once for each spell without a grant. When only the transport drops and comes back, the spell goes on. A new connection starts a new spell: a connect of the server, a restart of the server through the host, or a start of the host. A server process that restarts on its own, and that the host reconnects on the same connection, stays in its spell. A grant that the server accepted ends a spell, and a later loss starts another. When a spell that the agent was told of ends on the same connection, with a grant that admits one of the messages that need a capability, the framework writes one more row, of kind `mcpl-no-grant-ended`, which says that the server now holds a grant. The refusal itself is unchanged, and so are its error answer and its stderr line.
+- The connection has two new fields and one new event. `McplServerConnection.noGrantEnd` names the end of a policy exchange that left no grant. Its values are `'unanswered'`, `'errored'`, `'refused'`, `'no-mcpl'` and `'host-error'`, and it is null at other times. `McplServerConnection.noGrantTold` says whether the agent has been told of the current spell. While `noGrantEnd` is set, a refusal for lack of a capability raises a `'no-grant-refusal'` event. The event carries `{ method, end }`. The package exports their types, `McplNoGrantEnd` and `McplNoGrantRefusal`.
+
+### Changed
+
+- A held draft its resident leaves alone for a whole turn is set aside when
+  that turn ends, as the resident's own `drafts(action: "dismiss")` would, so
+  speech a send, a missing destination or a `skip_reply` held back asks for no
+  call when the resident doesn't want it sent. The turn that holds a draft
+  never sets it aside, so a draft is open at least through the turn after; a
+  `drafts` call that names it (a read, or a resend, whatever comes of it)
+  keeps it through that turn; and only a turn the model ends itself (its last
+  response, or a tool that ends it) sets anything aside, not one that is
+  refused, cut off, fails, is stopped, or runs silently. A bounce is left
+  open, as is a draft that may already have been posted. A draft set aside
+  can't be resent; its words stay in the resident's history. Resident-facing
+  text: the
+  held-draft notice and the turn-end receipt now end "left alone for a whole
+  turn, it is / they are set aside when that turn ends" in place of the
+  `dismiss` call (a receipt names a turn's bounces apart, with the old
+  wording), and the `drafts` tool description states the rule. The
+  `prose:drafts-dismissed` trace carries `auto: true` for these.
+
+- The framework now writes `[no-grant]` notices. It marks `[no-grant` in text from a participant or a server, as it marks its other notice openings.
+- After a manifest change, the host sends a new policy, and the server can refuse it. The stderr line for that refusal now gives the server's reason. When the server gave none, the line says "no reason".
+- The stderr lines for a refused policy, the first one and one after a manifest change, print the server's reason as the host's log lines print other text that a server chose: redacted, escaped, and cut to at most 256 UTF-16 code units. A reason with a space or a line break prints as a quoted JSON string.
+
+### Fixed
+
+- A failed send beside `skip_reply` now reaches the model before the turn
+  ends. A send is a call of a tool in the framework's speech list, such as
+  `send_message`, `send_dm` or `send_file`, or a `drafts` call that resends.
+  Only the step's own calls count, so a send made inside a script or through
+  `toolsets--act` isn't one. With sends in the same step, a `skip_reply` now
+  waits for their answers. Only then does it arm its wake and send its
+  tool-lifecycle `started` event. Only an answer marked `isError` counts as
+  a failure. If a send failed, the step's `skip_reply` calls don't run. Each
+  gets an error that names the failed tools and asks for `skip_reply` again.
+  The model is then called again with every answer of the step, unless a
+  call such as `sleep` ends the turn. That costs one more model call. A
+  refused `skip_reply` reports no tool-lifecycle events, and the refusal
+  happens once per turn. Later in the turn, `skip_reply` runs as before,
+  even beside a failed send. Beside a failed call that isn't a send,
+  `skip_reply` runs as before. A `skip_reply` with bad arguments is still
+  answered at once. A script's own `skip_reply` also runs at once. With
+  `sameRoundSkipReplyTextPolicy: 'ask'`, a step can meet both rules. It then
+  gets one refusal: the policy's words and one added sentence.
+
+## 0.35.3 — 2026-11-24
+
+### Added
+
+- The workspace's `read`, `read_image` and `write` can take a file outside
+  every mount. `WorkspaceConfig.outsideMounts: 'read-only'` lets `read` and
+  `read_image` take an absolute path, or one that starts with `~/`, and
+  `'read-write'` lets `write` take one too. Left out, every path is a
+  mount's, and nothing changes. Such a file is read and written as the
+  host's own user, through no mount's boundary, include or symlink rule, up
+  to 5 MB, and only where it's a regular file. Nothing of it is stored or
+  watched, and an undo leaves a write to it on disk. An absolute path that
+  lies in a mount's directory, links followed, is that mount's file, by that
+  mount's rules, so a read-only mount stays read-only.
+  Where the setting is on, the descriptions of those tools say what they
+  take, and so does the framework's own `read_image`, so setting it changes
+  what the agent's tool list says.
+
+### Fixed
+
+- An emoji no longer makes the reply judge fail. The judge shortens a long
+  text to its head and its tail. Its cut kept a fixed number of UTF-16 units
+  at each end, so it could keep half of an emoji's surrogate pair. The
+  provider refused such a request with HTTP 400 ("lone leading surrogate in
+  hex escape"). Under the default `onError: "wake"`, each refused batch then
+  woke the agent. The cut now keeps each pair whole. The judge also replaces
+  each lone surrogate in its request with U+FFFD before it sends the
+  request. A rule's `instructions` can hold one, for example.
+
+## 0.35.2 — 2026-11-22
+
+### Added
+
+- **`listMcplServers()` gives each server's own name and version** as
+  `serverInfo`: the `name` and the `version` that the last handshake of the
+  server's connection gave in MCP's `serverInfo`, each null where it gave
+  none. Each is the server's text: redacted as the server's other text is,
+  kept to one line, and with each opening of a framework notice tag marked.
+  `serverInfo` is null when that handshake gave neither, and while the
+  server has no connection that has made a handshake: before its first one,
+  and once its connection is gone, as for a closed tab. A later handshake,
+  such as a reconnect's, replaces it. `McplServerConnection` and
+  `ModernMcpConnection` have it as `serverInfo` too, and the package exports
+  its type, `McpServerInfo`. The legacy engine reads it from the
+  `initialize` answer, and the modern engine from its client's handshake,
+  where a server on MCP 2026-07-28 may give none.
+
+## 0.35.1 — 2026-11-20
+
+### Added
+
+- **`agent_settings` shows and switches the agent's own
+  `sameRoundSkipReplyTextPolicy`** as `same_round_skip_reply_text_policy`
+  (`'private'` or `'ask'`), in the form `send_silencing` has. `get` shows
+  the value in force: the agent's own choice, else its config's, else
+  `'private'`. `update` sets the agent's choice, and `reset` takes it off
+  when it names the field in `settings` or names nothing. The choice
+  overrides the config, persists with the agent's other runtime settings,
+  and applies from the agent's next response on at the latest. On native
+  tools, a `skip_reply` in the response that changes it is under the old
+  value. On the XML tool path, the hold at the turn's end reads the value
+  in force then, so a change in the same response applies to it. A
+  change made while a response is being written, by the host or by a script
+  still running from an earlier turn, can apply to that response. The
+  guard, a cut-off round, the XML tool path's hold at the turn's end and
+  the heartbeat notice read the value in force.
+  A heartbeat notice is written as its turn starts, so a change inside a
+  heartbeat turn shows in the next one's notice.
+  `AgentRuntimeSettingsPatch` and `AgentRuntimeSettingsSnapshot` carry
+  `sameRoundSkipReplyTextPolicy` (a required field of the snapshot type, so
+  a typed fixture or mock of one needs it). A stored value other than
+  `'private'` or `'ask'` is refused at a start, as a stored think-text
+  policy is.
+  - A derived agent and the subconscious still start at `'private'`,
+    whatever the agent's own choice, as they don't take its config's value.
+    A host's `deriveAgent` call can still set the policy in the child's own
+    config.
+  - Tool text: `agent_settings`' description and schema name the setting.
+    At the upgrade the tool block changes once for every agent that has
+    `agent_settings`, and a changed block misses the provider's prompt cache
+    once.
+  - After a rollback to 0.35.0 or 0.34.0, a stored choice is ignored and
+    the config's value applies. A persisted update, reset or cancel there of
+    the agent's budget, tail, pace, think-text policy or `send_silencing`
+    writes the record without the choice.
+
+### Changed
+
+- **`sameRoundSkipReplyTextPolicy: 'ask'` now holds text on the XML tool
+  path,** where it did nothing. That path gives no round content (membrane's
+  `roundContent`), so the policy refuses no `skip_reply` there (one that
+  asks for a wake it may not have is still refused for that). What a `skip_reply`
+  leaves unsent is held as `'skip-reply'` drafts at the turn's end, from
+  membrane's own parse of the turn, which keeps thinking apart: a cancelled
+  stream's `partialContent`, or a finished response's content.
+  - A `skip_reply` that runs ends the turn and cancels its stream. The
+    text of every round of that stream is held when the turn ends, after
+    the agent's earlier deliveries have run. Text that the agent marks
+    private in hybrid mode stays private, and nothing is held while the
+    agent's prose routing is `'disabled'`. A turn that another tool
+    ends, such as the sleep tool or a module's tool, is as before.
+  - At a natural end, the text of a round whose `skip_reply` was refused
+    for its wake, or of a response cut off with a `skip_reply` among its
+    unrun calls, is held in its place, and the turn's other text is
+    delivered as before. In hybrid and explicit mode the held text's
+    envelopes set the router's state in order. The same-round think
+    policy acts on native tools only, as before: on the XML tool path,
+    text beside `think` is held like any other.
+  - The resident isn't asked on this path. In locus and hybrid mode the
+    turn's receipt names the drafts. Explicit mode writes no receipt, and
+    the draft notice at the agent's next turn names them. The heartbeat
+    notice, which under `'ask'` says nothing of text
+    beside `skip_reply` staying private, is now true on this path.
+  - Where a cancelled stream reports no partial content, nothing is held,
+    and a `[skip-reply]` line says so.
+  - After a budget restart on this path, the first stream's text isn't
+    held; the `[speech-not-posted]` notice names it, as before.
+  - Who notices: an agent on the XML tool path whose config sets `'ask'`,
+    which now gets drafts where it got nothing. No connectome-host release
+    passes the key yet.
+
+## 0.35.0 — 2026-11-19
+
+### Breaking
+
+- **Hosts:** agent-framework now depends on `@animalabs/context-manager`
+  `^0.28.0` (was `^0.25.1`), and accepts `@animalabs/membrane`
+  `^0.8.0 || ^0.9.0 || ^0.10.0` (was `^0.8.0 || ^0.9.0`) and
+  `@animalabs/chronicle` `^0.6.0 || ^0.7.0` (was `^0.6.0`), the ranges
+  context-manager 0.28.0 declares. So beside a host's own membrane 0.10 or
+  chronicle 0.7.0, an install holds that one membrane and that one
+  chronicle, where it nested a membrane 0.9.0 and a chronicle 0.6.0 under
+  agent-framework and under context-manager, and context-manager was handed
+  a store from a chronicle it didn't load.
+  - **Who needs to act:** a host that depends on context-manager itself, and
+    a host that counted on images being stripped from a window (below). The
+    first needs `^0.28.0` too: beside a 0.25.x, 0.26.x or 0.27.x of its own, an
+    install holds two copies of context-manager, and a strategy the host
+    builds runs its own copy's code and isn't of the framework's classes.
+    So a `PassthroughStrategy` of the host's own, with
+    `subconscious.reader: 'forks'` and no `subconscious.strategyFactory`, is
+    refused where it ran before. A host that declares chronicle may stay on
+    `^0.6.0` or move to `^0.7.0`.
+  - **What a fresh install gets:** context-manager 0.28.0, membrane 0.10.4
+    and chronicle 0.7.0, unless the host's own ranges hold membrane or
+    chronicle lower. A lockfile's membrane 0.8.0 or 0.9.0, or chronicle
+    0.6.0, is still admitted.
+  - **membrane:** requests go out through the membrane the host passes. A
+    host that declares membrane sends through its own. One that doesn't
+    imports the copy this range installs, so a fresh install moves its
+    requests from membrane 0.9.0 to 0.10.4, with the changes membrane's
+    changelog for 0.10.0 to 0.10.4 lists.
+  - **chronicle:** a host with no chronicle of its own opens its existing
+    store with 0.7.0, which opens and reads a store 0.6.0 wrote. Neither
+    this package nor context-manager stores a chunked blob, so a store
+    written on 0.7.0 still opens on 0.6.0. chronicle 0.7.0 gives its errors
+    its own `ErrorCode` as `code`, where they carried napi's
+    `GenericFailure`: this package checks no chronicle error's `code` for
+    either value, and on POSIX reads an I/O failure's OS error from its
+    message, which is unchanged (on Windows it reads none, as before).
+  - **context-manager:** its changelog for 0.26.0, 0.27.0 and 0.28.0 lists
+    its changes. The framework opens every agent's context manager with its
+    own copy, and two of those changes alter what that copy does today.
+    Where a later tool call reuses an earlier call's id,
+    `stripUnpairedToolBlocks`, which the framework runs on a fork's seed,
+    now pairs each result with the nearest call before it with that id, so
+    it can drop a call or result it kept. And from 0.28.0 the memory
+    strategy and windowed passthrough strip no live image unless their
+    settings ask for it (`maxLiveImages`, `imageStripDepthTokens` and
+    `maxLiveImageBytes` default to 0, where they were 6, 30000 and 20 MiB).
+    Their ceilings are unchanged and still strip (`imageCeiling` 500 images,
+    `imageByteCeiling` 24 MiB), so a window's images stay bounded. Of the
+    strategies the framework builds itself, this reaches the persistent
+    subconscious's window, a windowed passthrough the framework passes no
+    image settings: it now keeps its images up to the ceilings. A resident
+    with no `strategy` of its own gets `PassthroughStrategy`, which never
+    stripped images. A host that passes a memory strategy and wants the old
+    limits sets the three options to their old values. 0.26.0's request limit
+    and 0.27.0's checks on a system change carrying `effort` apply only
+    where a caller passes `requestLimitTokens` or writes `effort`, and the
+    framework itself does neither. 0.28.0's `compressionFallbackModel`,
+    `carryStrandedSummaries` and kv-unified change costs are off unless a
+    strategy sets them.
+
+- **Hosts that build their own `EventGate`; hosts and modules that read an
+  `InferenceRequest`'s `wakeLines`, or a batched wake's `after` or `readsRow`;
+  and hosts whose trace tables name `gate:wake-line-omitted`:** a batched
+  wake's `[Gate: …]` line for events with a message of their own in the window
+  is no longer handed to the wake. AgentFramework's own gate wiring marks the
+  wake with the batch's rows, and a fresh start of its turn decides the line
+  from them, so a host that handles `requestInference` itself gets no such
+  line. Removed: `EventGate`'s `isNewestEntry` option, `WakeProvenance.line`,
+  `InferenceRequest.wakeLines`, the `WakeLine` and `wakeLineText` exports, and
+  the `gate:wake-line-omitted` trace. Migration: drop them. A batched wake no
+  longer passes `requestInference`'s `after`, where 0.33.0 passed the
+  placement of the line it wrote, and its `InferenceRequest` no longer carries
+  `readsRow`: the writes it is for, its line's among them, are
+  `provenance.writes`, and its rows are `readsRows` (in `.added`). 0.33.0
+  passed no placement where it handed the line to the wake instead, for a
+  batch of one message still the newest entry (`isNewestEntry`). A batch
+  with an event in the window that was given no write of its own (`evaluate`
+  without `after`) has no writes, so its wake is plain and starts its turn
+  even once the agent has answered. 0.33.0 marked such a wake by the line it
+  wrote, where it wrote one, so it could drop once that line was answered. A
+  write whose placement names no stored message (still unfilled, or held in
+  memory with no id yet) keeps the wake plain too. A host that handles
+  `requestInference` itself and wants a batched wake dropped once the agent
+  has answered it reads `provenance.writes`. Unchanged: when the gate
+  requests a wake, and a wake that isn't a batch's, which still carries
+  `readsRow` where 0.33.0 gave it one.
+
+- **Hosts:** a turn no longer waits for the agent's compression call already
+  in flight to end before it starts. Since the first slice of #114 every
+  resident's turn waited, whether or not its provider limits how fast input
+  tokens per minute may grow, so a turn that arrived during a compression
+  call started only when that call ended. The wait is now the agent's
+  `primaryWaitsForAuxiliary` (default false). A turn that starts beside a
+  compression call can compile before that call's summary lands, and its
+  request is then larger by what the summary would have folded.
+  - **Who needs to act:** a host with an agent on a model whose provider
+    refuses a large call for the rate its input tokens per minute grow at,
+    as Claude 3 Opus does (#114's case); and a host with an agent whose
+    budget leaves its model's window no room for a chunk not yet
+    summarized, which can pass the window where it fitted before.
+  - **Migration:** set `primaryWaitsForAuxiliary: true` in that agent's
+    config. Its turns then wait as before. The setting needs no sibling
+    version: it is this package's alone, and a host passes it in
+    `AgentConfig`. An agent-framework that has the wait (from #114's first
+    slice on) and predates the setting ignores the key and always waits, so
+    a host on one can set it before it raises its range. The setting is a
+    resident's: a conversation agent takes neither side of the provider
+    gate, and it does nothing there.
+  - **Unchanged:** a new compression call still waits while a turn holds
+    admission (from its start to its end, and while a released hold's turn
+    is on its way), whatever the setting. A provider's stated wait still
+    binds both kinds of call: a turn that starts beside a compression call
+    checks the waits again after its compile, so one that call's failure
+    records meanwhile holds the turn before anything is sent. That turn
+    has begun, so it traces `inference:started` and then `inference:failed`
+    with the wait's text, and its retry shows as held in
+    `providerAdmission`, as a conversation agent's does. An
+    organization-acceleration cooldown or a host's hold still holds the
+    turns and compression calls that start after it; one that a compression
+    call's failure arms while a turn beside it compiles doesn't stop that
+    turn's call, and what that call's own failure does is as for any
+    failed call.
+
+- **Hosts:** an explicit send no longer silences plain speech unless the
+  agent's config says so. Until now a `send_message`, `channel_publish`,
+  `reply_message`, `send_dm`, `reply_to_message`, `say`, `whisper` or `drafts`
+  resend held back, as drafts, the plain speech its round and later rounds
+  aimed where the send may have posted, in locus, hybrid and locked mode.
+  That is now the agent's `sendSilencing` (default false): plain speech
+  beside or after a send is routed as any other is.
+  - **Who needs to act:** a host with an agent, a resident or an ephemeral
+    one, that writes a note beside its sends ("sent", a summary of the
+    message) or repeats the message in plain speech. Those words were held
+    and are now posted, in the same channel as the send when that is where
+    the turn speaks.
+  - **Migration:** set `sendSilencing: true` in that agent's config. Its
+    sends then silence as before. An agent-framework that predates the
+    setting ignores the key and always silences. The setting needs no
+    sibling version. A host that builds `AgentConfig` from its own
+    configuration needs to pass the key: connectome-host does from the
+    release that takes `agent.sendSilencing` in a recipe, and an earlier
+    one refuses the key as unknown, so on it the setting can be turned on
+    only by the agent itself, through `agent_settings`. Either package can
+    be upgraded first.
+  - **The resident's own setting:** `agent_settings` reads `send_silencing`
+    on `get`, takes it (true or false) on `update`, and resets it when
+    `reset` names it in `settings` or names nothing, and
+    `AgentRuntimeSettingsPatch` and `AgentRuntimeSettingsSnapshot` carry
+    `sendSilencing`. A resident's choice overrides its config, persists with
+    its other runtime settings (`sendSilencing` is a required field of the
+    snapshot type, so a typed fixture or mock of one needs it), and applies
+    to sends from the agent's next
+    response on at the latest (a send made directly in the response that
+    changes it is counted under the old value). Turning it off doesn't undo
+    a hold an earlier send in the turn already set. A fork takes its
+    parent's live value.
+  - **Tool text:** the `drafts` tool's description names an explicit send
+    as a reason speech is held only for an agent whose sends silence, and
+    `agent_settings`' description and schema name the new setting. At the
+    upgrade the tool block changes for an agent that has `agent_settings`,
+    and for one that has `drafts` unless its `sendSilencing` is true (its
+    description is then the one it had). An agent with `drafts` gets a
+    changed block again each time its setting changes. A changed block
+    misses the provider's prompt cache once, and a fork whose setting
+    differs from its parent's doesn't share the parent's cached prefix.
+  - **Unchanged:** `skip_reply` keeps its round private, and `think` under
+    the private same-round policy holds its round back, whatever the
+    setting. Explicit mode never silenced on a send and disabled mode
+    routes nothing.
+  - **Timing:** with the setting off a round no longer waits for its sends'
+    answers before its plain speech is routed, and a script that names a
+    send tool doesn't make its `code_execution` round wait. One that names
+    `skip_reply` or `drafts` still does, as in explicit mode.
+
+### Added
+
+- `EventGate.evaluate(info, after)` takes where the host put the event's own
+  message (`WritePlacement`), which the host may fill in until the event's
+  batch is delivered. A debounced batch's wake carries the writes it is for
+  as `WakeProvenance.writes` (`WakeWrite`: `after`, and `replyTo`, the
+  channel a reply is owed in, absent for a message its server marked
+  `chat:ambient` or `chat:system`): the message of its own of each event that
+  has one and, where one is written, the batch's `[Gate: …]` line. They are
+  present only when every event with a message of its own was given its
+  write. `InferenceRequest.readsRows` marks a wake whose sole cause is those
+  rows, and AgentFramework's scheduler drops it once each row is done as a
+  `readsRow` is, judged with its own `replyTo`. A write whose placement
+  names no stored message for the woken agent leaves its wake unmarked, so
+  it starts its turn. `evaluate` ignores `after` for a folded render
+  (`GateEventInfo.folds`), which takes no write. EventGate's `isAnswered(after)`
+  option says whether the agent has answered a request that carried an
+  event's write, `false` only when the host knows it hasn't; the gate asks it
+  when a reply judge answers reply, and an event answered then loses its
+  write, so the wake starts its turn.
+
+- `InferenceRequest.answersMessageId`: the platform id of the one message a wake is for, in its `channelId`, as `getPendingRequests()` shows it. The framework sets it on a wake for one message from a channel or a push, the onboarding wake included, and carries it onto a rewind's retry and `/unstick`'s run. A refusal of the turn the wake opens is marked on that message, on a Discord channel, unless a rewind takes the refusal or the turn is an ephemeral run's. A wake the gate batches, even a batch of one message, and a module's wake carry none, nor does a re-armed turn that speaks in another channel than the message's. A start merged from wakes that don't all answer the same message, in the same channel, answers none: wakes for two messages, or a message's wake merged with one that answers no message, such as a timer's or a reaction's.
+
+- **`AgentConfig.sameRoundSkipReplyTextPolicy`: `'private'`, the behaviour
+  when it's omitted, or `'ask'`.** Under `'ask'`, ordinary text in a round
+  that calls `skip_reply`, which would otherwise stay private and be lost, is
+  held as a draft when it would have been posted, bounced or held had the round
+  not called `skip_reply`. The draft's cause is the new `'skip-reply'`, and it
+  notes where the text was going. Where some of a round's text would have
+  been posted or bounced without the `skip_reply`, the turn's first such
+  `skip_reply` is refused once. Its result is the held-draft notice, naming
+  the round's drafts and the `drafts` calls that resend or dismiss them, and
+  asks where they should go: to end the turn and keep the drafts, call
+  `skip_reply` again. The refused call arms no wake, and a tool-lifecycle
+  observer hears nothing of it. After that, a `skip_reply` runs, and text
+  beside it is held and named as any held draft is. Where a round's text
+  would only have been held, as in a heartbeat turn, or beside a send that
+  reached its destination for an agent whose sends silence (`sendSilencing`),
+  its `skip_reply` runs and the draft is named as any held draft is. Any other value of the policy is refused
+  when the agent is created.
+  - The `skip_reply`'s answer waits until its round's text is handled, which in
+    `hybrid` and `explicit` mode comes after the earlier rounds' deliveries. A
+    held `skip_reply` whose turn is replaced, reset or stopped before then, or
+    whose stream completes first, doesn't run and isn't refused, so it arms no
+    wake.
+  - In `hybrid` and `explicit` mode, such a round's envelopes set the sticky
+    target and the hold as they do in a round without `skip_reply`, and what
+    they would have published or bounced is held instead.
+  - Untouched: text in a `>>skip_reply` or `>>>skip_reply` envelope, text
+    beside a private `think` under `sameRoundThinkTextPolicy: 'private'`, a
+    silent turn, `proseRouting: "disabled"`, and an aside in a round whose
+    only send is a `drafts` call, where that send's hold keeps it (for an
+    agent whose sends silence). The guard
+    never refuses a script's `skip_reply`, though its round's text is held. A
+    round with no verbatim content (membrane's `roundContent`), as on the XML
+    tool path, is as under `'private'`: nothing is refused and nothing is
+    held.
+  - A derived agent and the subconscious don't take the policy from the agent.
+  - No tool's description or schema changes.
+  - After a rollback to a framework from before this release, a held
+    `'skip-reply'` draft still lists, resends and dismisses, but its cause
+    reads `undefined`.
+
+- **`healthSnapshot()` says when a turn is alive and when it is waiting to retry.** Each agent entry gains `turnAlive`
+  (a turn holds its token, or its continuation or retry is on its way, as the scheduler reads it) and `retrying`:
+  while the turn waits out its error policy's delay, `{ since, until?, nextTry, maxTries?, retryClass? }`, `until`
+  absent for a wait with no end date, otherwise `null`. A retry a provider hold keeps (a stated wait, an acceleration
+  limit or a host's hold) reads `retrying: null`, and `providerAdmission` shows the hold (`cooldownUntil`,
+  `cooldownReason`, `hostHold`). `status` is unchanged, and between a failed call and its retry it still reads `idle`,
+  since the failed call reset the agent's state; the two new fields say what it doesn't. A resident whose provider
+  answered `overloaded_error` for eight minutes read `idle` throughout, while its turn retried and a newer message
+  waited in the gate's buffer. `inference:waiting` carries the same `nextTry`, `maxTries` and `retryClass`. `nextTry`
+  is the error policy's place in its schedule, the count `maxTries` bounds: every failed start counts, whether or not
+  it reached the provider, and a provider hold that queues the turn again starts the count over. It is not a count of
+  sends.
+- **`ErrorAction` may say what the policy retries a failure as.** A retry action takes optional `retryClass` (such as
+  `overloaded`; one longer than 128 characters is shown as its start and end around a note of how much was left out)
+  and `maxTries` (the most tries that class allows, the first included, shown only as a positive whole number). They
+  are shown, not acted on. A turn re-armed after it ran out of tries ends at its second deadline expiry with no
+  completed round, transient failure or message said to it between them, whatever `maxTries` says.
+  `DefaultErrorPolicy` always fills `retryClass` with the class it decided by, and fills `maxTries` when that class's
+  schedule has a bound (`maxAttempts: null` leaves it out). An `overloaded` failure under settings with no overloaded
+  schedule takes `retryable`'s, as membrane does. A policy that leaves both out is shown with the try number alone.
+
+- **`host/command` `unstick-outcome` tells a surface how an `/unstick` came out, as labels.** It takes
+  `agentName` and answers `{ ok: true, outcome, rewinds, cause? }`. `outcome` is `cleared`, `gave-up`,
+  `turn-failed`, `agent-ended` or `host-stopped`, and `rewinds` counts the turns the session had set aside. `cause`
+  is `{ kind: 'refusal', category }` for `gave-up`, and `{ kind: 'failure', type?, status? }` for `turn-failed`: the
+  failed turn's type and HTTP status as the framework classes them, `safety` included. It never holds a provider's
+  message or explanation. Each request is answered once, at the next of the session's end or a turn of the agent
+  that runs out of retries inside the session. `turn-failed` ends no session and posts nothing. An end is kept, and
+  every request after it gets it at once, until the agent's next `unstick`. A `turn-failed` that no request waited
+  for is kept for the first request that comes, until a later answer replaces it or the agent's next `unstick` drops
+  it. A new `unstick` answers the agent's requests that still wait with `ok: false`, before its session starts. With
+  no session and nothing kept, it answers `ok: false`. While it waits it holds back no other command, and a stop
+  answers it `host-stopped`. The framework stores no row and sends
+  no request for an answer. The `unstick` acknowledgement gains `outcome: true` and `agentName`, the agent its
+  session is on, so a surface asks only a host that answers, and about the agent the session took.
+
+### Changed
+
+- **Residents:** a turn whose inference is exhausted before it got partway
+  writes no `[inference-failed]` note into the agent's context. Partway means
+  one of its rounds reached the context with its results, or had its tool
+  calls started and cut off. Everything else its failure does is as
+  before: stderr's `[inference-failed] agent=…` line, `failures.log`'s
+  `inference-exhausted` record, the consecutive-failure streak, the
+  `inference:exhausted` trace, the hard-down alert, and the poison-history
+  breaker, with its `[turns-set-aside]` note when it sheds history. So a
+  failure that comes back at every turn's first call, such as a provider
+  that's down or a context that's too long, no longer adds a note per turn
+  to the context it's sent with (#979).
+  - A turn that got partway still gets one note, which says how far it got
+    (its earlier rounds ran, or a round's tool calls were started and may
+    have taken effect) and, for a bound's cut, a stream's abort or
+    context-manager's refusal of a compile, the reason, without the advice
+    "If this recurs with the same cause, change approach rather than retrying
+    identically (e.g. drop an oversized attachment or an unsupported
+    setting)." A timed-out turn's note keeps "If a reply is still owed from
+    that turn, you can give it now."
+  - The reply judge reads the agent's context, so it no longer sees an
+    `[inference-failed]` note for a turn that did nothing. Its request tells
+    it instead: while the agent's last turn has failed and no turn has
+    started since, its `<if_you_wait>` part opens with "`X`'s last turn, `N`
+    ago, failed and may not have answered all of what woke it." That holds
+    whether the turn got partway or not, and for a start that threw before
+    its stream, such as at its turn checkpoint. The framework gives the
+    judge this through `ReplyJudgeDeps.failedLastTurn`, which is new and
+    optional and returns the new `FailedLastTurn` type (`{ at }`).
+  - `SUPPRESS_INFERENCE_FAILED_MARKER=1` now leaves out only that note, since
+    no other is written.
+  - Notes already in a store stay as they are.
+  - What this changes in what's published:
+    - README, a turn's call a bound cuts: "A fresh call that's cut too, with
+      no other failure between, ends the turn, and its `[inference-failed]`
+      note says the call timed out, that the call was made again and timed
+      out again, and, for a bound's cut, the reason" now reads that the
+      turn's note says so if the turn got partway, and that a turn that did
+      nothing gets no note.
+    - README, after the failure and stop notes: a new paragraph says when the
+      note is written, as above.
+    - `FrameworkConfig.exhaustedTurnRearmMs`'s doc: "A re-armed turn's
+      transient failure writes no `[inference-failed]` marker unless a round
+      of it ran or had its tool calls cut off; any other failure of it writes
+      one." Now a failure of a re-armed turn writes a note only when a round
+      of it ran or had its tool calls cut off, as any turn's failure does.
+    - 0.22.1: "a non-retryable failure that states a wait keeps its terminal
+      disposition (its marker and failure count)". Now such a failure keeps
+      its failure count, and its marker only when its turn got partway.
+    - 0.29.0: "A re-armed turn's transient failure writes no
+      `[inference-failed]` marker unless it got partway, so the agent's
+      context keeps the one the first exhaustion wrote; a failure of another
+      kind writes its own." Now no failure of a turn that didn't get partway
+      writes one, the first exhaustion's included, whatever its kind.
+    - 0.31.0: "A turn that ends on a timeout says so in its
+      `[inference-failed]` note: the model call timed out, or its last call
+      did … Other failures keep their wording and advice." Now only a turn
+      that got partway has the note, which says its last call timed out, and
+      no failure's note carries the advice.
+    - The `[assistant-persist]` stderr line for a thinking-only reply the
+      store refuses ended "— the turn produced no output. See the
+      refusal/inference-failed record for why.", though a turn whose earlier
+      rounds ran produced output, and a refusal never wrote an
+      `[inference-failed]` note. It now ends "(… no text and no tool_use).
+      If it was refused, see its [inference-refusal] line and failures.log
+      record."
+    - Earlier entries' wording of the note for a turn that did nothing ("the
+      model call failed … and produced no response, so nothing was sent")
+      describes only notes already in stores.
+
+- A debounced batch's `[Gate: …]` line names only the batch's events with no
+  message of their own in the window, quoting each, as it did: a module event
+  whose response stored no single message, for one. An MCPL channel message or
+  push, a message-mode heartbeat tick or a reminder, and a module event whose
+  response stored exactly one message, for every agent and not held from the
+  residents, where neither the event nor the message names a channel and the
+  event isn't console or API input, are in the window
+  already and get no line, where they were counted by channel in one ("N
+  messages in #chan (oldest ~Ns ago) — already shown above at arrival; this is
+  a batched wake, not new content"), or, for a batch's one message still the
+  newest entry, in one handed to the turn's start. A batch of such events alone
+  writes no line when it is delivered. A silent heartbeat tick stores nothing
+  and has no text to quote. It was counted in that line too, as a message
+  already shown, and now gets no line.
+  So a debounced reminder whose module stored its text no longer has that text
+  quoted again in a line, and under conversation routing the trunk, woken for
+  a fork's messages it doesn't hold, no longer gets a line saying they were
+  shown above. Such a module message is stored in the trunk's slot, so a
+  conversation fork's own window holds neither it nor, as before, a line
+  quoting it.
+- A module event whose one message a surgery's hold or an agent's recovery
+  keeps in memory when the event arrives is quoted in the line, as one with
+  no message is: its message has no stored row yet.
+- Where a row a reply could be meant for follows a batched wake's messages in an
+  agent's window when the turn the wake starts begins, such as another
+  channel's message stored during the batch's quiet period, that fresh start
+  writes one `[Gate: …]` line naming them by count and channel, or as having
+  none, as the agent's own row, before the start's own notices. A clock row,
+  a stored context injection, a row the agent's view leaves out, the batch's
+  own line quoting its other events and an unobserved co-resident's own round
+  don't count; an observed co-resident's round owed to the agent does, and so
+  does the agent's own row, such as its reply in another channel. Past the
+  window's 32 newest rows that don't count, the line is written. Each agent
+  the batch wakes decides its own line by its own window, once per wake, and
+  none is written while the host is quiesced. A window still in legacy mode
+  reads its slot's shared record, where only the delivery agent's start
+  writes the one line, so a co-resident's turn that starts before it has
+  none. A turn that
+  merges batched wakes names all their messages, and one that merges a wake
+  that isn't a batch's names none. 0.33.0 wrote such a line at the turn's
+  start only for a batch of one message still the newest entry when it fired;
+  now any batch's start does, and only where something follows its messages.
+- The reply judge, and `healthSnapshot()`'s `upcomingWakes`, are told that a
+  pending debounced batch only may wake an agent (`certain: false`) where
+  every event delivery gives that agent has a message of its own written to
+  its window, and so may the requests queued or held for it when each reads
+  rows (`readsRow`, `readsRows`), since such a wake starts no turn once the
+  agent has answered them. A batch that gives an agent an event with no
+  message of its own, or one written to another agent's window, stays
+  certain, and so does a request that reads no row.
+- `gate:judge-verdict`'s `woke` still says whether the gate goes on to deliver
+  the batch to wake the agent, and such a delivery may now start no turn.
+- Wake onboarding's offer describes a suggested `debounce` rule as
+  `debounceMs`'s description does: it wakes the agent once after a burst goes
+  quiet, unless by the time it would start the agent's turn every event in
+  the burst was written for the agent and the agent has read and answered it.
+- **Prompt cache:** `wake_add_rule`'s descriptions of `debounceMs` and of its
+  judge change, so the first request after the upgrade that carries that
+  tool misses the cache from its tool block on.
+
+- **Residents:** a heartbeat turn's notice, which says that plain speech in
+  that turn isn't posted but held as a draft, now adds "except in a round that
+  calls skip_reply, where it stays private and isn't held", which is what
+  happens to that text. An agent under `sameRoundSkipReplyTextPolicy: 'ask'`
+  gets the notice as before: on the native tool path its text in such a round
+  is held. On the XML tool path it isn't, and the notice still says it is.
+
+- **Wake onboarding doesn't ask about the servers a store already had.** A
+  host updated from a release without onboarding (0.32.0 or earlier) to
+  0.33.0 or 0.34.0 got a `[wake onboarding]` notice, and for an event that
+  waits on the agent a wake, for every MCPL server whose events one of its
+  catch-all rules lets by: all of its servers at once, on the day of the
+  update, though its agent had written its rules with those servers there.
+  Now the first start that finds a `gate.json` and no `wake-decisions.json`
+  records the servers it is configured with as predating onboarding, and each
+  is settled as `unasked` when it sends its first event, against what it
+  declares then, whatever the gate later decides about that event, with no
+  onboarding notice or wake (trace `gate:onboarding-decided` with
+  `state: "unasked"`). A server whose declarations can't be read when an
+  event comes is settled at a later event that finds them. A store that ran
+  0.33.0 or later with `gate.onboarding: false` and has a `gate.json` is
+  treated the same way when onboarding is turned on. Nothing else changes for
+  them: `event_tags` shows their suggestions, `wake_accept_suggestions` and
+  `wake_decline` answer them, and a declaration that changes after that first
+  event is asked about as any server's is; a change before it is part of what
+  the server is settled against, and brings no notice. A server added after
+  that start is offered as before, and so
+  is every server of a new store. `wake-decisions.json` is now written at the
+  first start, even with nothing decided, so that its absence means
+  onboarding has never started on the store; it gains a `predating` list
+  while any of those servers is unsettled, and `unasked` among its states. A
+  host that already started 0.33.0 or 0.34.0 and has a `wake-decisions.json`
+  is not affected; one that started either and has none yet (no server's
+  event was undecided) treats its next start as that first one. A decisions
+  file that can't be read is set aside and written anew, empty, at once:
+  onboarding had started there, so no server predates it.
+- **0.33.1, 0.33.2 and 0.33.3 have this change, and 0.34.0 doesn't.** A host
+  on one of them that went to 0.34.0 dropped its `unasked` records and its
+  `predating` list when 0.34.0 first wrote `wake-decisions.json`, such as at
+  its first offer, and those servers were offered there. This release can't
+  bring them back. Where 0.34.0 wrote no decision, this release finds the file
+  as the 0.33 release left it. A host on one of them that comes straight to
+  this release keeps them. Going back to 0.34.0 or 0.33.0 without restoring
+  the store's files drops them, and those servers are offered.
+
+### Fixed
+
+- **MCPL coalescing:** the coalescing state no longer grows with every message
+  a host admits, and an admission no longer rewrites all of it (#1028).
+  - The coalescer's cap of 4,096 subjects, which is unchanged, now reaches
+    subjects whose occurrence is placed. Over the cap, each admission walks
+    from the subject touched longest ago: it forgets a subject with nothing
+    placed, as before, and asks about one with a placed occurrence, which it
+    forgets once the agent has read it. It stops at the first subject whose
+    occurrence is unread, and passes over one whose batch is pending or
+    rendering, so the table can stay over the cap while those last. Before,
+    a subject with a placed occurrence was never forgotten, and discord-mcpl
+    gives every message its own subject.
+  - A later occurrence of a forgotten subject is answered as one of a
+    subject the host never saw: its answer names no `priorEventId`, an
+    `initial` occurrence's outcome is `first` where it was `appended`, and
+    a retraction that carries content is delivered where the host's
+    routing sends it, not to the agent that read the forgotten occurrence.
+  - Each change is appended to a new state, `mcpl/coalescing-journal`, with
+    a number. The table, `mcpl/coalescing`, is written whole, with the
+    number of the last change it holds, when the journal has grown to the
+    table's size since its last write, after a write that failed, after a
+    branch move, at a clean stop, and at a start that finds changes since.
+    A start applies only the changes numbered above its table's number.
+    Before, the whole table was written within 2 s of each admission, and
+    each admission also rewrote the list of receipts since,
+    `mcpl/coalescing-recent`, which is now only read, from a store an
+    earlier release wrote, and emptied.
+  - After a crash, a deferred batch whose render hadn't started renders at
+    the next assembly. Before, one accepted since the table's last write was
+    delivered as its fallback, since the record of its receipt couldn't say
+    whether its render had started. And after a plain occurrence displaced a
+    render that was the agent's first view, the next batch of that subject
+    is no first view after a crash, since the restored occurrence counts as
+    read. Before, the record of its receipt carried no occurrence, so that
+    batch could be one.
+  - A start refuses, naming `mcpl/coalescing-journal`, when the journal
+    after a numbered table can't be read, isn't a list, or holds an item
+    that isn't a numbered change of a subject, as it refuses for the table.
+  - Going back to an earlier release after a clean stop loses nothing,
+    unless the stop's write of the table failed, which the host logs. After
+    a crash it loses the changes since the table's last write: a retry of an
+    occurrence in that span is admitted again, and a batch accepted in it is
+    lost. A start of this release after an earlier one ignores the journal
+    that the earlier one left, since that table has no number.
+
+- A debounced gate batch's wake starts no turn for an agent that has already
+  read and answered every event in it (#814). Each event is judged as a direct
+  wake's message is: its message covered by a request the agent answered and,
+  for one a reply is owed for (a registered channel's, not marked
+  `chat:ambient` or `chat:system`), the agent's publication there since it
+  read it; or its message gone. Under `proseRouting: 'explicit'`, a
+  publication still on its way when a tool ends the turn isn't counted yet, so
+  that event's wake starts a turn: explicit mode doesn't hold a turn for its
+  deliveries. A message stored and not yet presented to the agent keeps the
+  wake. An event counts only for the agent its message was placed for: every
+  other agent the batch wakes still wakes for it, the other residents whose
+  windows hold it and, for a message routed to a conversation fork, the trunk
+  and every other fork, since a batch wakes every gate recipient (#243). The
+  scheduler judges it when the agent's turn would start. A request that fails
+  or is aborted answers nothing, though a round of the turn that came back
+  before it has answered what that round read. This covers MCPL channel
+  messages, those routed to a conversation fork included, and pushes,
+  message-mode heartbeat ticks and reminders, and module events whose response
+  stored exactly one message, for every agent, where neither the event nor the
+  message names a channel and the event isn't console or API input. A module
+  message stored only for the agents its response asked inference for, or one
+  held from the residents, is quoted, as before. An event with no message of
+  its own keeps the wake,
+  unless a turn already under way read and answered the batch's line, which
+  quotes it. A silent heartbeat tick stores nothing and isn't quoted, so it
+  keeps the wake. A judge rule's batch is judged so too where no judge decided
+  it (none wired, or one that failed, timed out or made no call, with
+  `onError: "wake"`), and on a reply verdict, except for an event the gate's
+  `isAnswered` counts as answered when the judge answers. AgentFramework's
+  counts one a request the agent had answered carried, whether or not it had
+  published there, and one whose writer or message is gone, or where it can't
+  tell. Such an event keeps the wake, so the judge's reply stands. A deferred
+  render's batched wake is unchanged.
+
+- A refused turn's reaction now goes on the message the turn answered, in that message's channel, and the failure log's `locus` names that channel. Before, both took the latest message delivered from any channel: after a mention pushed from a channel the agent hadn't opened, the reaction went on an earlier message in another channel, or on none, and `locus` named that other channel or was `null`. A turn that answers no single message marks none. That's one started from wakes that don't all answer the same message, such as several messages at once or a message's wake merged with a timer's or a reaction's, whether they were merged while the agent was busy, quiesced or waiting out its provider; one the gate's batch woke, even a batch of one message; one a module's request woke; one woken by a timer; and a turn re-armed after its retries ran out, when its speech had moved from the channel that woke it. Its `locus` names the channel it was woken for, if it was woken for one, unless the wake gave only a channel id that no single registered channel answers to, as when two servers register it. An ephemeral run's refused turn still adds no reaction anywhere and its record names no `locus`, as 0.23.0 says, even when a channel message names the run in its `targetAgents`, and a rewind's retry of that turn carries no channel. A turn woken by a reaction or a deletion marks none either, nor does one woken by an edit, unless the coalescer delivered that edit as the agent's first view of its message. A refusal that the auto-rewind or `/unstick` rewinds is still not marked, as before, since the reaction is the last resort. The refusal they give up on is.
+- The refusal auto-rewind's retry (`refusalHandling.autoRewind`, off by default) now speaks in the channel of the message the shed turn answered, as the agent's prose routing takes it, and a refusal of it that isn't rewound again is marked on that message. `/unstick`'s run, and with it its retry, and the retry of the poison-history breaker, which is on by default, answer what the agent's newest turn woken for a channel answered, in that message's channel, while that turn is unfinished, though a turn woken for no channel, such as a heartbeat's, ran after it. A refused turn is unfinished. A turn that completed, that an operator stopped, or that an operator's quiesce abandoned leaves nothing for them to continue. Where that turn is finished, or after a restart, `/unstick`'s run and the breaker's retry answer no message and have no channel. They still take the wake channels of the agent's latest turn, which `main`'s `/unstick` didn't. The rewind sheds the turn's newest exchange, which is that message when the refused round was the turn's first, and the retry sees the marker saying a turn was set aside in its place. Before, the retry had no channel. Under the default `speech.locus: 'delivery'`, a resident's retry spoke in the all-except hold's channel while one was open, and otherwise what it said stayed in the agent's archive, where the person who had written that message never saw it. So the retry's request no longer carries the notice "[routing] Your plain speech currently has no channel", and the requests after it carry a `[delivered]` receipt where they carried `[send-undeliverable]`. A later turn with no channel of its own can now be told "[routing] Your plain speech currently has no channel", since the retry's channel was the last one announced. While the message the retry answers is still in what the agent is sent, the retry ranks with addressed wakes. Once the rewind has set that message aside, any addressed wake outranks the retry, and the retry still outranks ambient wakes. A retry of a turn woken for a channel but answering no single message ranks as one whose message was set aside. An ambient wake that arrives before a retry with a channel starts doesn't take that channel, whatever the retry's rank. The refusal auto-rewind's retry of a turn woken for no channel, such as a timer's, carries no channel, as before. A conversation fork's retry spoke in its home channel, as it still does. Locked, explicit and disabled prose routing route a retry's speech as they route any turn's.
+
 ## 0.34.0 — 2026-11-09
 
 ### Breaking
