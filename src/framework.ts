@@ -10371,6 +10371,15 @@ export class AgentFramework {
         /** The Membrane every round of this pass is sent through (the resident's own). */
         transport: Membrane;
         send<T>(tail: readonly NormalizedMessage[], consume: (stream: YieldingStream) => Promise<T>): Promise<T>;
+        /**
+         * One side request of this pass that is not base plus a tail, such as
+         * the summary call of a compaction (compactPrivateTail): sent through
+         * the same transport under the same admission, ownership and hold
+         * checks as `send`, and one at a time with it. `request` is sent as
+         * given; the pass's base and its tools are not added. Aborts when
+         * `options.signal` or the pass's hold does.
+         */
+        complete(request: NormalizedRequest, options?: { signal?: AbortSignal }): Promise<NormalizedResponse>;
         /** Present only when `holdOrdinaryStarts` was asked for (PrivatePassHoldHandle). */
         hold?: PrivatePassHoldHandle;
         /** Present only when `besideOrdinaryTurn` was asked for: this pass's sends are admitted beside an ordinary turn. */
@@ -10522,6 +10531,29 @@ export class AgentFramework {
           }
         }, typeof model === 'string' ? model : undefined, beside);
         return ownHold ? sent.finally(() => { ownHold.sending = false; }) : sent;
+      },
+      complete: (request: NormalizedRequest, options: { signal?: AbortSignal } = {}): Promise<NormalizedResponse> => {
+        // The same fences as `send`, in the same order.
+        if (ownHold?.ended !== undefined) {
+          return Promise.reject(new MaintenanceWithdrawnError(`private request withdrawn: the private pass hold ended (${ownHold.ended})`));
+        }
+        if (!beside && this.providerGateBlocked(agentName)) {
+          return Promise.reject(new MaintenanceWithdrawnError('private request withdrawn: provider admission would wait'));
+        }
+        if (ownHold?.sending) {
+          return Promise.reject(new Error('private request refused: an earlier send of this held pass has not settled (a held pass sends one round at a time)'));
+        }
+        if (ownHold) ownHold.sending = true;
+        const requestModel = typeof request.config?.model === 'string' ? request.config.model : typeof model === 'string' ? model : undefined;
+        const done = this.withAuxiliaryAdmission(agentName, async () => {
+          const now = owned(beside);
+          if (now) throw new MaintenanceWithdrawnError(`private request withdrawn: ${now}`);
+          const signals = [options.signal, ownHold?.controller.signal].filter((s): s is AbortSignal => s !== undefined);
+          const signal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+          if (signal?.aborted) throw new MaintenanceWithdrawnError('private request withdrawn: aborted before it was sent');
+          return assembled.transport.complete(request, signal ? { signal } : {});
+        }, requestModel, beside);
+        return ownHold ? done.finally(() => { ownHold.sending = false; }) : done;
       },
       ...(beside ? { beside: true as const } : {}),
       ...(ownHold
