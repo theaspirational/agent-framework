@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { JsStore } from '@animalabs/chronicle';
-import type { Membrane, ContentBlock, NormalizedRequest, NormalizedResponse, YieldingStream, DetailedUsage, ToolParameter, ToolResult as MembraneToolResult, ToolResultContentBlock, StreamEvent } from '@animalabs/membrane';
+import type { Membrane, ContentBlock, NormalizedMessage, NormalizedRequest, NormalizedResponse, YieldingStream, DetailedUsage, ToolParameter, ToolResult as MembraneToolResult, ToolResultContentBlock, StreamEvent } from '@animalabs/membrane';
 import { MembraneError } from '@animalabs/membrane';
 import { classifyFailure, retryDecision, MEMBRANE_RETRY_SETTINGS, type RetryClass, type RetrySettings } from '@animalabs/membrane/retry';
 import { deadlineCut, isDeadlineExpiry, resolveInferenceBounds, wholeCallMs, type InferenceBounds } from './inference-bounds.js';
@@ -2661,6 +2661,26 @@ class MaintenanceWithdrawnError extends CompressionWithdrawn {
   }
 }
 
+/** Why a private round of a pass opened with `besideOrdinaryTurn` was not admitted. Fixed labels. */
+export type PrivateRoundDeferralReason = 'provider-wait' | 'primary-pending' | 'provider-cooldown' | 'auxiliary-slot-busy';
+
+/**
+ * A private round of a pass opened with `besideOrdinaryTurn` that was refused at admission
+ * (PrivateMainRoundOptions). It is thrown by the admission step alone, before the round's opener is
+ * called: nothing of this round was handed to the transport, and nothing was counted in flight. No other
+ * failure of a send has this class, so a caller may take it, and only it, as leave to send the same round
+ * again later. `privateRoundDeferred` is the fixed reason. It is a withdrawal (CompressionWithdrawn), so a
+ * caller that does not know it treats it as one.
+ */
+export class PrivateRoundDeferredError extends MaintenanceWithdrawnError {
+  readonly privateRoundDeferred: PrivateRoundDeferralReason;
+  constructor(reason: PrivateRoundDeferralReason) {
+    super(`private round deferred before transport (${reason})`);
+    this.name = 'PrivateRoundDeferredError';
+    this.privateRoundDeferred = reason;
+  }
+}
+
 /**
  * A runtime-settings preview's reason, from what stopped it: the strategy's
  * known throws as the codes `RuntimeSettingsPreview.reason` documents, and
@@ -3293,6 +3313,75 @@ function unbatchedStoreRefusal(store: JsStore): string | undefined {
 }
 
 /** Local per-residence provider admission (AF #114 bounded first slice). */
+/** Options for AgentFramework.openPrivateMainRound. Without any, it behaves as before. */
+export interface PrivateMainRoundOptions {
+  /**
+   * Opt in to hold the resident's ordinary starts for the pass: taken when
+   * the pass opens (declined if an ordinary start already owns admission or
+   * a turn is alive or on its way), it requeues the resident's wakes at the
+   * scheduler's busy test, unchanged, until it ends: on `hold.release()`, at
+   * `timeoutMs` after it was taken, at stop(), or when the open declines or
+   * throws. Bounded: `timeoutMs` is required, an integer number of ms from 1
+   * to PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS (Node's timer range); anything else
+   * throws a RangeError before the hold or any ownership is taken.
+   */
+  holdOrdinaryStarts?: { timeoutMs: number };
+  /**
+   * Opt in to send this pass's rounds beside an ordinary turn of the agent.
+   * The pass opens as any other (only with no turn alive). Each `send` is
+   * then admitted or refused in one synchronous step. It is refused, before
+   * the round's opener is called, with a PrivateRoundDeferredError while a
+   * provider wait binds the round's model (`provider-wait`), a held turn's
+   * retry is pending (`primary-pending`), a cooldown or host hold parks the
+   * agent (`provider-cooldown`), or any auxiliary call of the agent is in
+   * flight (`auxiliary-slot-busy`); otherwise the round is counted in flight
+   * in that same step. A turn alive or starting does not refuse it and never
+   * waits for it. A send is never parked. The count is the agent's own: it
+   * knows nothing of other agents on the same provider account or route.
+   * Cannot be combined with `holdOrdinaryStarts` (a TypeError before
+   * anything is taken). The opening then carries `beside: true`.
+   */
+  besideOrdinaryTurn?: boolean;
+}
+
+/** The Host's handle on a held private pass (openPrivateMainRound with `holdOrdinaryStarts`). */
+export interface PrivatePassHoldHandle {
+  /**
+   * Aborts when the hold ends, whyever (release, timeout, stop, decline).
+   * After it aborts, `send` rejects, and the cancel of a round in flight has
+   * been tried: best effort, as a stream whose cancel throws may run on (the
+   * failure is logged and alerted, not thrown). Neither the abort nor the
+   * cancel joins or stops the round's consumer: the Host must check the
+   * signal before any effect its consumer would still make (a read already
+   * taken, a write) and make none once aborted.
+   *
+   * A held pass sends one round at a time: a `send` made while an earlier
+   * one has not settled (admission, open, or its consumer still running) is
+   * rejected before anything reaches the transport.
+   */
+  readonly signal: AbortSignal;
+  /** End the hold now (idempotent); call it on every exit: success, decline, failure, cancel. */
+  release(): void;
+}
+
+/** One held private pass (AgentFramework.privatePassHolds). */
+interface PrivatePassHold {
+  /** The resident it was taken on: a replacement of the same name is not held. */
+  readonly agent: Agent;
+  /** Aborted, with the end's reason, when the hold ends. */
+  readonly controller: AbortController;
+  timer?: ReturnType<typeof setTimeout>;
+  /** Why it ended, once it has. */
+  ended?: string;
+  /** The private round's stream open now, if any: its cancel is tried when the hold ends. */
+  inFlight?: YieldingStream;
+  /** A send of this pass has been made and has not settled (one at a time). */
+  sending?: boolean;
+}
+
+/** The longest hold openPrivateMainRound takes: Node's largest timer delay (2^31 - 1 ms). */
+export const PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS = 2_147_483_647;
+
 interface LocalProviderGate {
   primaryDepth: number;
   primaryPending: boolean;
@@ -4791,6 +4880,14 @@ export class AgentFramework {
   /** An operator's maintain (maintenanceTick) asked for the pass running or about to run: the run it records is kept in the history whatever it met. A pass with nothing to run records none. */
   private maintenancePassRequested = false;
   private providerGates: Map<string, LocalProviderGate> = new Map();
+  /**
+   * Host-owned private passes that opted in to hold ordinary starts
+   * (openPrivateMainRound's `holdOrdinaryStarts`), by agent name. While one
+   * stands, the scheduler's busy test requeues that resident's wakes as it
+   * does for a turn alive; it ends (and leaves this map) on release, its
+   * timeout, a stop, or a decline before it was handed out.
+   */
+  private privatePassHolds: Map<string, PrivatePassHold> = new Map();
   private providerAccelerationCooldowns: Map<string, ProviderAccelerationCooldown> = new Map();
   private providerAccelerationRecoveries: Map<string, ProviderAccelerationRecovery> = new Map();
   private providerAccelerationLastRecovery: Map<string, ProviderAccelerationReceipt> = new Map();
@@ -6840,6 +6937,15 @@ export class AgentFramework {
     // (first live run, 2026-10-12, finding D: a reader fork ended silently).
     for (const run of this.ephemeralRuns.values()) run.endReason ??= 'host-stop';
     this.providerAdmissionClosed = true;
+    // A held private pass ends with admission: its next send is fenced, and
+    // a round in flight is cancelled (its consumer still settles).
+    // A cancel that throws is kept among stop()'s errors, as for any step.
+    for (const [name, hold] of [...(this.privatePassHolds ?? [])]) {
+      step(() => {
+        const cancelFailed = this.endPrivatePassHold(name, hold, 'the framework is stopping');
+        if (cancelFailed !== undefined) throw cancelFailed.error;
+      });
+    }
     for (const wake of [...this.retryWaitWakers]) step(wake);
     this.guardSpillsClosed = false;
     step(() => this.queue.close());
@@ -7248,17 +7354,39 @@ export class AgentFramework {
     if (gate.auxiliaryInFlight === 0) return;
     await new Promise<void>((resolve) => gate.idleWaiters.push(resolve));
   }
-  private async withAuxiliaryAdmission<T>(agentName: string, run: () => Promise<T>, model?: string): Promise<T> {
+  /**
+   * Why a private round sent beside an ordinary turn is not admitted now, or
+   * null (PrivateMainRoundOptions.besideOrdinaryTurn). Synchronous, and its
+   * caller counts the round in flight in the same step. A turn alive
+   * (primaryDepth) is no reason. Everything else that parks or refuses an
+   * auxiliary call is one, and so is any auxiliary call in flight: such a
+   * round is never a second auxiliary call of the agent.
+   */
+  private besideAdmissionDeferral(agentName: string, gate: LocalProviderGate, model: string | undefined): PrivateRoundDeferralReason | null {
+    if (this.providerWaits?.active(agentName, model ?? EVERY_MODEL)) return 'provider-wait';
+    if (gate.primaryPending) return 'primary-pending';
+    if (this.cooldownBlocksAuxiliary(agentName)) return 'provider-cooldown';
+    if (gate.auxiliaryInFlight > 0) return 'auxiliary-slot-busy';
+    return null;
+  }
+  private async withAuxiliaryAdmission<T>(agentName: string, run: () => Promise<T>, model?: string, beside = false): Promise<T> {
     const gate = this.providerGate(agentName);
     // A surgery's hold or a stop withdraws the call before a provider wait
     // can refuse it: either is the framework's own doing, and no failure.
     this.withdrawMaintenanceUnderSurgery();
     this.withdrawMaintenanceWhenStopping(agentName);
+    // A private round beside an ordinary turn (`beside`) is refused or
+    // admitted in this one step: from this check to the count below nothing
+    // is awaited, so two rounds asked for together cannot both pass it. It
+    // is never parked (it skips the loop), and the wait check below finds
+    // nothing this one has not already refused.
+    const deferred = beside ? this.besideAdmissionDeferral(agentName, gate, model) : null;
+    if (deferred) throw new PrivateRoundDeferredError(deferred);
     this.refuseHeldProviderModel(agentName, model);
     // A parked call is woken when the gate opens, when stop() closes
     // admission, or when a surgery takes the store; one woken while the gate
     // is still closed parks again.
-    while (this.providerGateBlocked(agentName)) {
+    while (!beside && this.providerGateBlocked(agentName)) {
       gate.deferredAuxiliary++;
       try {
         await new Promise<void>((resolve) => gate.auxiliaryWaiters.push(resolve));
@@ -9937,6 +10065,325 @@ export class AgentFramework {
         return { tool_result_inline_max_chars: null };
       },
     };
+  }
+
+  /**
+   * The tool surfaces a main inference round of `agent` declares: the
+   * request snapshot, the compression tools and the header tools, captured
+   * together before context hooks can refresh tools. Shared by an ordinary
+   * start (startAgentStream) and a private round (openPrivateMainRound).
+   */
+  private activationTools(agent: Agent): {
+    requestSnapshot: InferenceToolSnapshot;
+    compressionTools: import('./types/index.js').ToolDefinition[];
+    tools: import('./types/index.js').ToolDefinition[];
+  } {
+    const requestSnapshot = this.captureInferenceToolSnapshot(agent);
+    // Capture both surfaces together before context hooks can refresh tools.
+    const presentation = this.inspectToolPresentation(agent.name, requestSnapshot);
+    const compressionTools = presentation?.available
+      ?? structuredClone(this.availableToolsForPresentation(agent.name, requestSnapshot));
+    // The tool list: what the agent's presentation advertises, less the
+    // host's own toolsets (the built-in one, servers it has as tabs).
+    const tools = this.headerTools(agent.name, presentation?.advertised ?? compressionTools);
+    return { requestSnapshot, compressionTools, tools };
+  }
+
+  /**
+   * The context injections a main inference round of `agent` gathers:
+   * module gatherContext, then MCPL beforeInference hooks, each scoped to
+   * the agent's channels. Shared by an ordinary start and a private round
+   * (which declines before calling it when any hook server would observe).
+   */
+  private async gatherActivationInjections(agent: Agent, trigger?: InferenceRequest): Promise<ContextInjection[] | undefined> {
+    let injections: ContextInjection[] | undefined;
+    // Module gatherContext (fail-open, per-module timeout — the module's
+    // contextTimeoutMs, else the registry default). Injections are
+    // channel-scoped via scopeInjectionsForAgent, matching the MCPL hook
+    // injections below, so conversation forks don't see cross-channel
+    // content.
+    try {
+      const moduleInjections = this.scopeInjectionsForAgent(
+        agent.name,
+        await this.moduleRegistry.gatherContext(agent.name),
+      );
+      if (moduleInjections.length > 0) {
+        injections = moduleInjections;
+      }
+    } catch (error) {
+      console.error('Module gatherContext error:', error);
+    }
+
+    // MCPL beforeInference hooks (fail-open)
+    if (this.hookOrchestrator) {
+      try {
+        const hookParams = this.buildBeforeInferenceParams(agent, trigger);
+        const hookInjections = this.scopeInjectionsForAgent(
+          agent.name,
+          await this.hookOrchestrator.beforeInference(hookParams, (serverId) => this.channelsForServer(agent.name, serverId)),
+        );
+        if (hookInjections.length > 0) {
+          injections = injections ? [...injections, ...hookInjections] : hookInjections;
+        }
+      } catch (error) {
+        console.error('beforeInference hook error:', error);
+      }
+    }
+
+    return injections;
+  }
+
+  /** Whether any MCPL server would be called (observe or inject) by a beforeInference fan-out. */
+  private hasBeforeInferenceHookServers(): boolean {
+    return this.hookOrchestrator?.hasBeforeInferenceServers() === true;
+  }
+
+  /**
+   * Open a Host-owned private pass on `agentName`'s own main inference
+   * round (opt-in; no ordinary path calls it). It assembles once, through
+   * the same tool, injection and request assembly an ordinary start uses,
+   * as a non-committing compile, and returns that frozen base request with
+   * `send(tail, consume)`: each call takes auxiliary admission (not primary
+   * turn ownership; withdrawn, never parked, while the gate is closed),
+   * rechecks ownership and lifecycle, opens one round of
+   * base plus the caller's private tail through the resident's own opener,
+   * hands the stream to `consume`, and cancels it and releases admission on
+   * every exit. The stream never reaches the framework's stream driver: no
+   * wake, typing, trace, store, delivery, tool dispatch, receipt or
+   * after-turn work. Declined (not substituted) where the ordinary start
+   * would first store an injection, a hook server would observe, the agent
+   * is busy or not idle-stable (Agent.privateRoundDeclined).
+   *
+   * Without options an ordinary wake may start between (or beside) the
+   * pass's sends, and the next send is then withdrawn. With
+   * `holdOrdinaryStarts` the pass holds the resident's ordinary starts from
+   * its open until its hold ends (PrivateMainRoundOptions,
+   * PrivatePassHoldHandle): wakes wait at the scheduler's busy test, as for a
+   * turn alive, so the pass's own sends and the gaps between them run
+   * undisturbed. Sends still meet every other check (stop, quiesce,
+   * surgery, a provider's wait or hold, the declared tools).
+   */
+  async openPrivateMainRound(agentName: string, options: PrivateMainRoundOptions = {}): Promise<
+    | {
+        ok: true;
+        base: NormalizedRequest;
+        /** The compile `base` was assembled from (Agent.assemblePrivateRound): read-only, local, never sent. */
+        compiled: import('./thinking-drops.js').CompiledForRequest;
+        /** The Membrane every round of this pass is sent through (the resident's own). */
+        transport: Membrane;
+        send<T>(tail: readonly NormalizedMessage[], consume: (stream: YieldingStream) => Promise<T>): Promise<T>;
+        /** Present only when `holdOrdinaryStarts` was asked for (PrivatePassHoldHandle). */
+        hold?: PrivatePassHoldHandle;
+        /** Present only when `besideOrdinaryTurn` was asked for: this pass's sends are admitted beside an ordinary turn. */
+        beside?: true;
+      }
+    | { ok: false; declined: string }
+  > {
+    if (options.besideOrdinaryTurn !== undefined && typeof options.besideOrdinaryTurn !== 'boolean') {
+      throw new TypeError('openPrivateMainRound: besideOrdinaryTurn must be a boolean');
+    }
+    const beside = options.besideOrdinaryTurn === true;
+    if (beside && options.holdOrdinaryStarts) {
+      throw new TypeError('openPrivateMainRound: besideOrdinaryTurn cannot be combined with holdOrdinaryStarts');
+    }
+    const holdTimeoutMs = options.holdOrdinaryStarts?.timeoutMs;
+    if (options.holdOrdinaryStarts
+      && !(Number.isInteger(holdTimeoutMs) && holdTimeoutMs! >= 1 && holdTimeoutMs! <= PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS)) {
+      throw new RangeError(`openPrivateMainRound: holdOrdinaryStarts.timeoutMs must be an integer number of ms from 1 to ${PRIVATE_PASS_HOLD_MAX_TIMEOUT_MS}, got ${String(holdTimeoutMs)}`);
+    }
+    const agent = this.agents.get(agentName);
+    if (!agent) return { ok: false, declined: `agent ${agentName} not found` };
+    let hold: PrivatePassHold | undefined;
+    // This AF instance cannot be restarted after stop() claims it.
+    // `besideSend`: a send of a pass opened with `besideOrdinaryTurn`. A turn
+    // alive does not end such a pass; every other reason stands. The opening
+    // itself always asks without it.
+    const owned = (besideSend = false): string | null => hold?.ended !== undefined ? `the private pass hold ended (${hold.ended})`
+      : this.agents.get(agentName) !== agent ? 'the agent was replaced or removed'
+      : !this.running || this.stopHasBegun() || this.providerAdmissionClosed ? 'the framework is not running or provider admission is closed'
+        : this.quiesced ? 'the host is quiesced'
+          : !besideSend && (this.activeTurnTokens.has(agentName) || this.activeStreams.has(agentName)) ? 'an ordinary turn is active'
+            : null;
+    const first = owned() ?? (agentName === this.subconsciousAgentName ? 'the subconscious carries a disposition injection' : null)
+      ?? (this.hasBeforeInferenceHookServers() ? 'an MCPL beforeInference hook server would observe the round' : null)
+      ?? agent.privateRoundDeclined();
+    if (first) return { ok: false, declined: first };
+    if (options.holdOrdinaryStarts) {
+      // Taken here, synchronously with the checks above, or not at all: an
+      // ordinary start that already acquired admission, or a turn alive or
+      // on its way (a continuation, a held retry), wins and the pass
+      // declines; a wake not yet started waits for the hold instead.
+      const taken = this.hasTurn(agentName) ? 'a turn of the agent is alive or on its way'
+        : this.providerGateBlocked(agentName) ? 'an ordinary start or a provider hold owns provider admission'
+          : this.privatePassHolds.has(agentName) ? 'another private pass holds the agent'
+            : null;
+      if (taken) return { ok: false, declined: taken };
+      const held: PrivatePassHold = { agent, controller: new AbortController() };
+      this.privatePassHolds.set(agentName, held);
+      hold = held;
+    }
+    // From here every exit that hands no pass out ends the hold: a decline,
+    // or anything thrown while the pass is prepared (gathering, assembly,
+    // the tools fingerprint, the hand-out itself).
+    try {
+      return await this.preparePrivateMainRound(agentName, agent, hold, holdTimeoutMs, owned, beside);
+    } catch (error) {
+      if (hold) this.endPrivatePassHold(agentName, hold, 'its preparation failed');
+      throw error;
+    }
+  }
+
+  /** openPrivateMainRound after its checks (and its hold, if asked for, is taken). */
+  private async preparePrivateMainRound(
+    agentName: string, agent: Agent, hold: PrivatePassHold | undefined, holdTimeoutMs: number | undefined,
+    owned: (besideSend?: boolean) => string | null,
+    beside = false,
+  ): Promise<Awaited<ReturnType<AgentFramework['openPrivateMainRound']>>> {
+    if (hold) {
+      const held = hold;
+      // The timer has no caller to take an error: the end it runs contains
+      // its stream's cancel (endPrivatePassHold), and this catch anything else.
+      held.timer = setTimeout(() => {
+        try {
+          this.endPrivatePassHold(agentName, held, `timed out after ${holdTimeoutMs}ms`);
+        } catch (error) {
+          console.error(`[private-pass] ${agentName}: ending the hold at its timeout threw: ${describeFailureWithFrames(error)}`);
+        }
+      }, holdTimeoutMs);
+      held.timer.unref?.();
+    }
+    const decline = (declined: string): { ok: false; declined: string } => {
+      if (hold) this.endPrivatePassHold(agentName, hold, `declined: ${declined}`);
+      return { ok: false, declined };
+    };
+    const { tools, compressionTools } = this.activationTools(agent);
+    let injections = await this.gatherActivationInjections(agent);
+    const afterGather = owned() ?? (this.hasBeforeInferenceHookServers() ? 'an MCPL beforeInference hook server would observe the round' : null);
+    if (afterGather) return decline(afterGather);
+    const plan = this.planInjectionStores(agent, injections);
+    if (plan && plan.rows.length > 0) return decline('an ordinary start would first store a changed injection');
+    if (plan) {
+      const placed = new Set(plan.leftAt);
+      const left = (injections ?? []).filter((_, at) => placed.has(at));
+      injections = left.length > 0 ? left : undefined;
+    }
+    const assembled = await agent.assemblePrivateRound(tools, injections, compressionTools, this.inferenceBounds);
+    if (!assembled.ok) return decline(assembled.declined);
+    const afterAssembly = owned();
+    if (afterAssembly) return decline(afterAssembly);
+    const toolsKey = JSON.stringify(tools);
+    const model = assembled.base.config?.model;
+    const ownHold = hold;
+    return {
+      ok: true,
+      base: assembled.base,
+      compiled: assembled.compiled,
+      transport: assembled.transport,
+      send: <T>(tail: readonly NormalizedMessage[], consume: (stream: YieldingStream) => Promise<T>): Promise<T> => {
+        // A pass whose hold has ended sends nothing more (the fence).
+        if (ownHold?.ended !== undefined) {
+          return Promise.reject(new MaintenanceWithdrawnError(`private round withdrawn: the private pass hold ended (${ownHold.ended})`));
+        }
+        // Never after a wait: a round that would park at the gate is
+        // withdrawn before it parks, so no send follows ordinary work that
+        // ran meanwhile against this pass's frozen base.
+        // A pass opened with `besideOrdinaryTurn` is not withdrawn here: its
+        // round is refused or admitted in the admission step itself
+        // (withAuxiliaryAdmission, `beside`), which is not a wait either.
+        if (!beside && this.providerGateBlocked(agentName)) {
+          return Promise.reject(new MaintenanceWithdrawnError('private round withdrawn: provider admission would wait'));
+        }
+        // One round at a time: the hold tries the cancel of one stream in
+        // flight, so a second send while the first is unsettled (waiting for
+        // admission, opening, or its consumer still running) is refused here,
+        // before it reaches the transport.
+        if (ownHold?.sending) {
+          return Promise.reject(new Error('private round refused: an earlier send of this held pass has not settled (a held pass sends one round at a time)'));
+        }
+        if (ownHold) ownHold.sending = true;
+        const sent = this.withAuxiliaryAdmission(agentName, async () => {
+          const now = owned(beside) ?? (JSON.stringify(this.activationTools(agent).tools) !== toolsKey ? 'the declared tools changed' : null);
+          if (now) throw new MaintenanceWithdrawnError(`private round withdrawn: ${now}`);
+          const stream = assembled.open(tail);
+          // The hold can end synchronously inside the opener (a release or
+          // stop reached from the transport), before the stream is in flight
+          // where its end would have cancelled it. Checked at the hand-off:
+          // the stream is cancelled here, once, contained as the hold's own
+          // cancel is, and the send is withdrawn without entering `consume`.
+          if (ownHold?.ended !== undefined) {
+            this.cancelPrivatePassStream(agentName, ownHold.ended, stream, true);
+            throw new MaintenanceWithdrawnError(`private round withdrawn: the private pass hold ended (${ownHold.ended})`);
+          }
+          if (ownHold) ownHold.inFlight = stream;
+          try {
+            return await consume(stream);
+          } finally {
+            if (ownHold?.inFlight === stream) ownHold.inFlight = undefined;
+            stream.cancel();
+          }
+        }, typeof model === 'string' ? model : undefined, beside);
+        return ownHold ? sent.finally(() => { ownHold.sending = false; }) : sent;
+      },
+      ...(beside ? { beside: true as const } : {}),
+      ...(ownHold
+        ? {
+            hold: {
+              signal: ownHold.controller.signal,
+              release: () => { this.endPrivatePassHold(agentName, ownHold, 'released'); },
+            },
+          }
+        : {}),
+    };
+  }
+
+  /**
+   * End a held private pass, once: later sends are fenced (owned() reads
+   * `ended`), it leaves the map, so the resident's requeued wakes start at
+   * the scheduler's next pass, the hold's signal aborts with the reason, and
+   * the cancel of a private round in flight is tried. That cancel is best
+   * effort: one that throws is logged and alerted, not thrown (the timeout
+   * has no caller to take it, and a release on the Host's exit path should
+   * not fail), and returned for stop() to keep. A failed cancel may leave the
+   * stream running; either way the round's consumer is not stopped or
+   * joined: the Host's own reads and writes after this are its own to fence
+   * (on the signal).
+   */
+  private endPrivatePassHold(agentName: string, hold: PrivatePassHold, reason: string): { error: unknown } | undefined {
+    if (hold.ended !== undefined) return undefined;
+    hold.ended = reason;
+    if (hold.timer !== undefined) clearTimeout(hold.timer);
+    if (this.privatePassHolds.get(agentName) === hold) this.privatePassHolds.delete(agentName);
+    const stream = hold.inFlight;
+    hold.inFlight = undefined;
+    hold.controller.abort(new MaintenanceWithdrawnError(`private pass hold ended: ${reason}`));
+    return stream ? this.cancelPrivatePassStream(agentName, reason, stream) : undefined;
+  }
+
+  /**
+   * Try a held private round's stream's cancel, best effort (endPrivatePassHold,
+   * and a send whose hold ended inside its opener): one that throws is logged
+   * and alerted, not thrown, and returned for stop() to keep.
+   */
+  private cancelPrivatePassStream(
+    agentName: string, reason: string, stream: YieldingStream, atHandOff = false,
+  ): { error: unknown } | undefined {
+    try {
+      stream.cancel();
+      return undefined;
+    } catch (error) {
+      try {
+        const after = atHandOff
+          ? ['the stream may run on, unread (its send was withdrawn before its consumer)', 'that stream may run on, unread']
+          : ['the stream may run on; its consumer is not stopped', "that stream may run on until the Host's consumer settles"];
+        console.error(`[private-pass] ${agentName}: the hold ended (${reason}), but its round's stream's cancel threw, so ` +
+          `${after[0]}: ${describeFailureWithFrames(error)}`);
+        this.opsAlert('private-pass-cancel-failed', agentName,
+          `${agentName}'s held private pass ended (${reason}), and later sends are fenced, but the cancel of its round ` +
+          `${atHandOff ? 'as it was opened' : 'in flight'} threw, so ${after[1]}: ${describeFailure(error)}`,
+          { data: { reason } });
+      } catch { /* reporting is best effort too */ }
+      return { error };
+    }
   }
 
   private captureInferenceToolSnapshot(agent: Agent): InferenceToolSnapshot {
@@ -23884,7 +24331,13 @@ export class AgentFramework {
       // Truthiness, not `!== null`: prototype-built harnesses (and any field
       // added later) leave the slot undefined, which must read as "not held".
       const surgeryHeld = !!this.surgeryHold;
-      if (surgeryHeld || providerPrimaryWaiting || turnAlive || agent.state.status === 'inferring' || agent.state.status === 'streaming' || agent.state.status === 'waiting_for_tools') {
+      // A Host-owned private pass that holds this resident (opted in, and
+      // taken before any ordinary start acquired admission) keeps its wakes
+      // queued, as they wait for a turn alive: the same requests, requeued
+      // here and started by a later pass once the hold ends. Read
+      // defensively, as the prototype-built harnesses set no map.
+      const privatePassHeld = this.privatePassHolds?.get(agentName)?.agent === agent;
+      if (surgeryHeld || privatePassHeld || providerPrimaryWaiting || turnAlive || agent.state.status === 'inferring' || agent.state.status === 'streaming' || agent.state.status === 'waiting_for_tools') {
         // Re-queue requests, but warn if they've been pending too long.
         // Suppressed while quiesced: a drain-phase busy requeue is expected,
         // not a wedge tell.
@@ -23905,6 +24358,8 @@ export class AgentFramework {
           // This line is the wedge's tell (idle+turn-alive, forever).
           const shownStatus = surgeryHeld && agent.state.status === 'idle'
             ? `idle+surgery(${this.surgeryHold!.verb})`
+            : privatePassHeld && agent.state.status === 'idle'
+              ? 'idle+private-pass'
             : turnAlive && agent.state.status === 'idle'
               ? 'idle+turn-alive'
               : agent.state.status;
@@ -29557,14 +30012,7 @@ export class AgentFramework {
     if (earlyTypingChannel) this.showTurnTyping(routing, earlyTypingChannel);
 
     try {
-      const requestSnapshot = this.captureInferenceToolSnapshot(agent);
-      // Capture both surfaces together before context hooks can refresh tools.
-      const presentation = this.inspectToolPresentation(agent.name, requestSnapshot);
-      const compressionTools = presentation?.available
-        ?? structuredClone(this.availableToolsForPresentation(agent.name, requestSnapshot));
-      // The tool list: what the agent's presentation advertises, less the
-      // host's own toolsets (the built-in one, servers it has as tabs).
-      const tools = this.headerTools(agent.name, presentation?.advertised ?? compressionTools);
+      const { requestSnapshot, compressionTools, tools } = this.activationTools(agent);
 
       // Gather context from modules (pull-based) and MCPL hooks (push-based)
       // Both produce ContextInjection[] that get merged before inference.
@@ -29579,38 +30027,7 @@ export class AgentFramework {
         agent.onCompiledToSend = (messages) => hub.observeCompile(name, messages);
       }
 
-      // Module gatherContext (fail-open, per-module timeout — the module's
-      // contextTimeoutMs, else the registry default). Injections are
-      // channel-scoped via scopeInjectionsForAgent, matching the MCPL hook
-      // injections below, so conversation forks don't see cross-channel
-      // content.
-      try {
-        const moduleInjections = this.scopeInjectionsForAgent(
-          agent.name,
-          await this.moduleRegistry.gatherContext(agent.name),
-        );
-        if (moduleInjections.length > 0) {
-          injections = moduleInjections;
-        }
-      } catch (error) {
-        console.error('Module gatherContext error:', error);
-      }
-
-      // MCPL beforeInference hooks (fail-open)
-      if (this.hookOrchestrator) {
-        try {
-          const hookParams = this.buildBeforeInferenceParams(agent, trigger);
-          const hookInjections = this.scopeInjectionsForAgent(
-            agent.name,
-            await this.hookOrchestrator.beforeInference(hookParams, (serverId) => this.channelsForServer(agent.name, serverId)),
-          );
-          if (hookInjections.length > 0) {
-            injections = injections ? [...injections, ...hookInjections] : hookInjections;
-          }
-        } catch (error) {
-          console.error('beforeInference hook error:', error);
-        }
-      }
+      injections = await this.gatherActivationInjections(agent, trigger);
 
       // An ephemeral watchdog may dispose this Agent while hooks/compile await,
       // and stop() may close provider admission. Do not create a provider

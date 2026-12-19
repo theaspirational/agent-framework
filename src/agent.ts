@@ -2565,8 +2565,40 @@ export class Agent {
       };
     }
 
+    const stream = this.openRound(request, options);
+
+    this._state = { status: 'streaming', stream };
+    return {
+      stream,
+      request,
+      ...(continuePrompt ? { continuePrompt } : {}),
+      // Read against the messages the stream sends, which membrane's report indexes (RoundReport's coordinates).
+      placeDrops: (entries) => placeThinkingDrops(entries, request.messages, compiled),
+      ...this.requestNotes(binding, compiled),
+      ...(compiled.provenance
+        ? { carriedBodies: new Set(compiled.provenance.messages.flatMap((m) => m.kind === 'raw' ? m.bodies.map((b) => b.messageId) : [])) }
+        : {}),
+      ...(compiled.recordedAfter !== undefined ? { thinkingRecordedAfter: compiled.recordedAfter } : {}),
+      ...(compiled.provenance ? { thinkingBranch: branchKey(compiled.provenance.branch) } : {}),
+      ...(kvEnabled
+        ? {
+            takeKvSubmission: () => kvQueue.shift(),
+            drainKvSubmissionIds: () => kvQueue.splice(0).map((item) => item.submissionId),
+          }
+        : {}),
+    };
+  }
+
+  /**
+   * The one opener of a resident inference round: the resident's own
+   * Membrane, its `streamYielding`, with the option set every main round
+   * sends. `startStreamWithInjections` opens the ordinary round with it, and
+   * `openPrivateRound` each private round of a Host-owned pass, so the two
+   * never construct a different client or settings.
+   */
+  private openRound(request: NormalizedRequest, options: Pick<ActivationRequestOptions, 'membraneRetries' | 'inferenceBounds'>): YieldingStream {
     const agent = this;
-    const stream = this.membrane.streamYielding(request, {
+    return this.membrane.streamYielding(request, {
       emitTokens: true,
       emitBlocks: false,
       emitUsage: true,
@@ -2590,26 +2622,76 @@ export class Agent {
           ? 0 : agent.refusalHandling?.retries ?? 0;
       },
     });
+  }
 
-    this._state = { status: 'streaming', stream };
+  /**
+   * Why this agent cannot assemble a private round now, or null. A private
+   * round is a non-committing (dry-run) ordinary assembly of the current
+   * stored context (not a promise of the next request), admitted only where that
+   * compile has nothing of its own to commit or settle first: an idle agent,
+   * a tool-result guard with no pending batch, recovery or queued history
+   * edit, no kv-unified receipt work, no live-budget restore or compile in
+   * flight. Otherwise the caller declines rather than send a request that
+   * may differ from the ordinary one.
+   */
+  privateRoundDeclined(): string | null {
+    if (this._state.status !== 'idle') return `agent ${this.name} is ${this._state.status}`;
+    const guard = this.toolResultGuard;
+    if (!guard.idle || guard.hasPending || guard.recovering) return 'the tool-result guard has pending, recovering or unrecorded work';
+    const strategy = (this.contextManager as unknown as { getStrategy?: () => unknown }).getStrategy?.() as
+      { isKvUnifiedEnabled?: () => boolean } | undefined;
+    if (strategy?.isKvUnifiedEnabled?.() === true) return 'kv-unified receipts are enabled';
+    if (this.kvOpenQueue && this.kvOpenQueue.length > 0) return 'kv-unified receipts are open';
+    if (this.restoredAtOnce) return 'a restored context budget is not yet proven by a sent compile';
+    if (this.compilesRunning.size > 0) return 'a compile at the live budget is running';
+    return null;
+  }
+
+  /**
+   * Assemble, once, the ordinary request for the current stored context, for
+   * a Host-owned private pass: the same `assembleActivationRequest` and
+   * guard preparation `startStreamWithInjections` runs, as a dry run (it
+   * commits, stores, notes and observes nothing), with no wake, stream id,
+   * state, receipt or annotation work. `open(tail)` sends that frozen base
+   * plus the caller's private tail through the same opener as an ordinary
+   * round; the caller consumes the stream itself (it never reaches the
+   * framework's stream driver) and must cancel it on every exit.
+   * `compiled` is that same compile's messages and provenance, as the
+   * request was assembled from them (the object `placeThinkingDrops` reads):
+   * read-only, for the caller's own local exposure proof; nothing of it is
+   * sent.
+   */
+  async assemblePrivateRound(
+    availableTools: ToolDefinition[],
+    injections: ContextInjection[] | undefined,
+    compressionTools: ToolDefinition[] = availableTools,
+    inferenceBounds?: InferenceBounds | null,
+  ): Promise<
+    | {
+        ok: true;
+        base: NormalizedRequest;
+        compiled: CompiledForRequest;
+        transport: Membrane;
+        open: (tail: readonly NormalizedMessage[]) => YieldingStream;
+      }
+    | { ok: false; declined: string }
+  > {
+    const before = this.privateRoundDeclined();
+    if (before) return { ok: false, declined: before };
+    const { request, compiled } = await this.assembleActivationRequest(availableTools, injections, undefined, compressionTools, {
+      dryRun: true,
+      membraneRetries: false,
+    });
+    request.messages = this.toolResultGuard.prepareRequest(request.messages, false);
+    const after = this.privateRoundDeclined();
+    if (after) return { ok: false, declined: after };
+    const base: NormalizedRequest = Object.freeze({ ...request, messages: Object.freeze([...request.messages]) as NormalizedMessage[] });
     return {
-      stream,
-      request,
-      ...(continuePrompt ? { continuePrompt } : {}),
-      // Read against the messages the stream sends, which membrane's report indexes (RoundReport's coordinates).
-      placeDrops: (entries) => placeThinkingDrops(entries, request.messages, compiled),
-      ...this.requestNotes(binding, compiled),
-      ...(compiled.provenance
-        ? { carriedBodies: new Set(compiled.provenance.messages.flatMap((m) => m.kind === 'raw' ? m.bodies.map((b) => b.messageId) : [])) }
-        : {}),
-      ...(compiled.recordedAfter !== undefined ? { thinkingRecordedAfter: compiled.recordedAfter } : {}),
-      ...(compiled.provenance ? { thinkingBranch: branchKey(compiled.provenance.branch) } : {}),
-      ...(kvEnabled
-        ? {
-            takeKvSubmission: () => kvQueue.shift(),
-            drainKvSubmissionIds: () => kvQueue.splice(0).map((item) => item.submissionId),
-          }
-        : {}),
+      ok: true,
+      base,
+      compiled,
+      transport: this.membrane,
+      open: (tail) => this.openRound({ ...base, messages: [...base.messages, ...tail] }, { membraneRetries: false, inferenceBounds }),
     };
   }
 
