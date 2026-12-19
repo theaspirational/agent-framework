@@ -6,6 +6,18 @@ export { AgentFramework, AgentStoppedError, BudgetPreflightError, DefaultErrorPo
 export { isReasoningLoss } from './reasoning-loss.js';
 export type { RuntimeSettingsPreview, HostModeStatus, DeriveAgentOptions, PrivateMainRoundOptions, PrivatePassHoldHandle, PrivateRoundDeferralReason } from './framework.js';
 export { Agent } from './agent.js';
+export {
+  compactPrivateTail,
+  isContextLengthRefusal,
+  type CompactablePrivatePass,
+  type CompactedPrivateTail,
+  type CompactionChain,
+  type CompactionChainCallOptions,
+  type CompactionChainOutcome,
+  type CompactionSpanMessage,
+  type CompactPrivateTailOptions,
+  type PrivateTailCompaction,
+} from './private-round-compaction.js';
 export { FLAT_MINIMUM_MS, type InferenceBoundsOptions } from './inference-bounds.js';
 export { storedInjectionMarkOf, type StoredInjectionMark } from './stored-injections.js';
 export type { StartStreamResult } from './agent.js';
