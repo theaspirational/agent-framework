@@ -5723,6 +5723,11 @@ export class AgentFramework {
   private readonly streamCarried = new WeakMap<YieldingStream, Set<MessageId>>();
   /** Per ordinary stream whose strategy has `noteAnsweredRequest`, its opening input evidence until completion. */
   private readonly streamAnswerEvidence = new WeakMap<YieldingStream, AnsweredRequestEvidence>();
+  /** Per stream with answer evidence, what its settled tool boundaries saw of its explicit sends (noteStreamSends):
+   *  how many the framework's own delivery path confirmed delivered (SEND_REACH), and whether any send it can't
+   *  vouch for, any script that may have sent, or any arrival heard mid-stream came first. Read only when a
+   *  skip_reply ends the stream (giveDeliveredSkipReceipt). */
+  private readonly streamSendEvidence = new WeakMap<YieldingStream, { streamId: number; delivered: number; doubt: boolean }>();
   /** Per pending round's blocks (pendingAssistantBlocks' value), what membrane held as that round's reply
    *  (`roundContent`, its results left out); null where the round has no `roundContent` (XML or fallback). Keyed by
    *  the blocks themselves, so it goes wherever they go. */
@@ -21108,6 +21113,9 @@ export class AgentFramework {
             if (turnTrigger) this.turnPrompts.delete(turnTrigger);
           }
 
+          // What this settled round says of the stream's sends, for a skip_reply that may end it.
+          if (currentState.stream) this.noteStreamSends(currentState.stream, currentState.toolResults, heard.length > 0);
+
           // Check if any tool result requested endTurn
           const shouldEndTurn = currentState.toolResults.some(tc => tc.result.endTurn);
 
@@ -21262,7 +21270,7 @@ export class AgentFramework {
           // now (settleTurnEnded admits it, or withholds it when its audit
           // isn't durable), instead of leaving it pending across the idle
           // gap, or for a later stop to withhold.
-          if (shouldEndTurn) agent.toolResultGuard.settleTurnEnded();
+          const endAdmitted = shouldEndTurn ? agent.toolResultGuard.settleTurnEnded() : false;
           const endingStream = currentState.stream;
           if (shouldEndTurn && endingStream
             && !this.cancelLiveStream(agent, 'turn_ended', 'a tool result that ends the turn', () => endingStream.cancel())) {
@@ -21283,6 +21291,9 @@ export class AgentFramework {
             if (currentState.stream) {
               this.streamBoundaryEnds.get(currentState.stream)?.('turn_ended');
             }
+            // A skip_reply after the stream's sends were confirmed delivered answered its request; any other
+            // tool-ended stream gives nothing, and its evidence goes with the stream.
+            if (endingStream) this.giveDeliveredSkipReceipt(agent, endingStream, currentState.toolResults, endAdmitted);
             this.emitTrace({ type: 'inference:turn_ended', agentName: agent.name });
           } else if ((overBudget || overPhysical) && this.providerAdmissionClosed) {
             // A stopping framework starts no continuation: the turn ends with
@@ -30710,6 +30721,7 @@ export class AgentFramework {
     const startTime = Date.now();
     const requestId = `${agent.name}-${startTime}-${Math.random().toString(36).slice(2, 8)}`;
     const myStreamId = agent.streamId;
+    if (this.streamAnswerEvidence.has(stream)) this.streamSendEvidence.set(stream, { streamId: myStreamId, delivered: 0, doubt: false });
     const myIncarnation = this.registry.ref(agent.name).incarnation;
     // Membrane's usage events are cumulative across the stream's tool loop,
     // so the latest is everything the stream has been billed for so far:
@@ -38142,12 +38154,60 @@ export class AgentFramework {
    * tool-result guard held at its boundary and has since settled to the originals is named. A reply with no
    * `roundContent` to vouch for ends noting instead, as a round's does.
    */
-  /** Consume the evidence once, delivering only for a natural completion. */
+  /**
+   * A settled tool round of a stream with answer evidence: count each explicit send whose result the framework's
+   * own delivery path marked delivered to a channel (SEND_REACH: an MCPL send whose result names a channel the
+   * registry resolves, or a channel_publish or drafts resend the server acknowledged `delivered`). Anything the
+   * framework can't vouch for leaves the stream in doubt for good: a send with any other reach (an error, a refusal,
+   * a result naming no channel or one the registry doesn't know, as a send whose server answers only an id does),
+   * a code_execution call (its script's sends aren't this round's results), or an arrival this boundary heard.
+   * Neither a tool's name nor its text counts as a delivery.
+   */
+  private noteStreamSends(stream: YieldingStream, results: readonly CompletedToolCall[], heardArrival: boolean): void {
+    const record = this.streamSendEvidence.get(stream);
+    if (!record) return;
+    if (heardArrival) record.doubt = true;
+    for (const tc of results) {
+      if (tc.name === CODE_EXECUTION_TOOL_NAME) {
+        record.doubt = true;
+      } else if (isSendCall({ name: tc.name, input: tc.input })) {
+        const reach = SEND_REACH.get(tc.result);
+        if (reach?.kind === 'channel' && reach.delivered && tc.result.isError !== true && tc.result.refused !== true) record.delivered++;
+        else record.doubt = true;
+      }
+    }
+  }
+
+  /**
+   * A tool result ended `stream`'s turn (its cancel went through). Its request was answered, and the receipt given
+   * as `skip_reply_after_delivery`, only when all of this holds: every result that ended the turn is the
+   * framework's own skip_reply, settled (not an error or a refusal), and no result of that last round failed or was
+   * refused; that round's batch was admitted (not withheld for an undurable audit); the stream's settled rounds
+   * confirmed at least one delivery and left nothing in doubt (noteStreamSends); and the stream still owns its
+   * agent, whose strategy is still the one that asked (giveAnsweredReceipt). Otherwise the evidence is consumed
+   * with no receipt, so nothing later can give one for this stream.
+   */
+  private giveDeliveredSkipReceipt(
+    agent: Agent, stream: YieldingStream, results: readonly CompletedToolCall[], admitted: boolean,
+  ): void {
+    const record = this.streamSendEvidence.get(stream);
+    this.streamSendEvidence.delete(stream);
+    const enders = results.filter((tc) => tc.result.endTurn);
+    const skipped = enders.length > 0 && enders.every((tc) => tc.name === 'skip_reply');
+    const settled = results.every((tc) => tc.result.isError !== true && tc.result.refused !== true && tc.result.success !== false);
+    const confirmed = !!record && record.delivered > 0 && !record.doubt;
+    this.giveAnsweredReceipt(agent, stream, record?.streamId ?? -1,
+      skipped && settled && admitted && confirmed ? 'skip_reply_after_delivery' : undefined);
+  }
+
+  /** Consume the evidence once, delivering only for a natural completion, or a skip_reply after confirmed delivery
+   *  (giveDeliveredSkipReceipt, the only caller that names that end). */
   private giveAnsweredReceipt(agent: Agent, stream: YieldingStream, streamId: number, stopReason?: string): void {
     const evidence = this.streamAnswerEvidence.get(stream);
     if (!evidence) return;
     this.streamAnswerEvidence.delete(stream);
-    if (stopReason !== 'end_turn' && stopReason !== 'stop_sequence') return;
+    this.streamSendEvidence.delete(stream);
+    if (stopReason !== 'end_turn' && stopReason !== 'stop_sequence' && stopReason !== 'skip_reply_after_delivery') return;
     if (this.agents.get(agent.name) !== agent || agent.streamId !== streamId) return;
     const failed = (error: unknown) => {
       console.error(`[answered-request] ${agent.name}: its context strategy's noteAnsweredRequest failed; the turn is unchanged:`, error);

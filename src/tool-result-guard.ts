@@ -504,13 +504,16 @@ export class ToolResultGuard {
   /** The turn ended (endTurn/skip_reply) before the batch was submitted:
    * nothing was refused, so admit it exactly as an unguarded agent would.
    * Leaving it pending would turn it into a permanent withheld notice on
-   * restart and disable ordinary refusal handling on the next turn. */
-  settleTurnEnded(): void {
+   * restart and disable ordinary refusal handling on the next turn.
+   * False when it withheld the batch (its audit wasn't durable); true when it
+   * admitted it, or had none pending. */
+  settleTurnEnded(): boolean {
     const pending = this.pending;
-    if (!pending) return;
+    if (!pending) return true;
     this.settle(pending, pending.durable
       ? { type: 'accepted', reason: 'turn_ended' }
       : { type: 'withheld', reason: 'audit_not_durable' }, pending.durable);
+    return pending.durable;
   }
 
   /** A refusal arrived while the pending batch was never on the wire (the

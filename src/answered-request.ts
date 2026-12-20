@@ -48,7 +48,18 @@ export interface AnsweredRequestReceipt {
   readonly withheld: readonly WithheldCarriedBody[];
   /** Always empty. A completed request does not authenticate any stored reply. */
   readonly output: readonly AnsweredOutputRow[];
-  readonly stopReason: 'end_turn' | 'stop_sequence';
+  /**
+   * How the stream ended. `end_turn` and `stop_sequence` are the provider's
+   * own natural completion. `skip_reply_after_delivery` is no provider stop:
+   * the model ended the stream with a settled skip_reply after the same
+   * physical stream's explicit sends were each confirmed delivered by the
+   * framework's own channel path (an MCPL send whose result names a channel
+   * the registry resolves, or a channel publish or drafts resend the server
+   * acknowledged `delivered`), with no script, unconfirmed send or mid-stream
+   * arrival before it. A skip_reply alone, or after a send whose delivery the
+   * framework can't confirm, gives no receipt.
+   */
+  readonly stopReason: 'end_turn' | 'stop_sequence' | 'skip_reply_after_delivery';
 }
 
 /** A post-completion observer; a returned promise is observed but not awaited. */

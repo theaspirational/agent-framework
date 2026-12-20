@@ -12,7 +12,8 @@
 //    "content"? (content blocks, instead of text; [] included)}
 //   {"op":"rename","channelId":…,"label":…}             (channels/changed)
 //   {"op":"publish-mode","mode":"delivered"|"not-delivered"|"no-receipt"|"error"|"hang"}
-//   {"op":"send-mode","mode":"delivered"|"no-channel"|"error"|"hang","answers"?:channelId}  (SEND_TOOL=1; SEND_TOOL_NAME names the tool, send_message by default)
+//   {"op":"send-mode","mode":"delivered"|"no-channel"|"pilot"|"error"|"hang","answers"?:channelId}  (SEND_TOOL=1; SEND_TOOL_NAME names the tool, send_message by default;
+//    "pilot" answers {result,msg,id} with no channelId unless "answers" names one)
 //   {"op":"history","channelId":…,"history":[ChannelIncomingMessage…]}
 // Host-side channels/publish and channels/open calls are recorded to
 // STATUS_PATH as JSONL ({event:'publish', channelId, text, messageId}).
@@ -251,6 +252,10 @@ rl.on('line', (line) => {
       reply(msg.id, { content: [{ type: 'text', text: `Discord refused part 2. Attempted destination: ${args.channelId}` }], isError: true });
     } else if (sendMode === 'no-channel') {
       reply(msg.id, { content: [{ type: 'text', text: 'sent' }] });
+    } else if (sendMode === 'pilot') {
+      // A legacy stream send's answer: result, msg and a numeric id, naming no
+      // channel; `answers` adds a channelId, and nothing else, to the same answer.
+      reply(msg.id, { content: [{ type: 'text', text: JSON.stringify({ result: 'success', msg: '', id: 100 + ++posted, ...(sendAnswers ? { channelId: sendAnswers } : {}) }) }] });
     } else {
       reply(msg.id, { content: [{ type: 'text', text: JSON.stringify({ messageId: `sent-${++posted}`, channelId: sendAnswers ?? args.channelId }) }] });
     }
