@@ -8,6 +8,7 @@ export { AssembledRequestRefusedError, type AssembledRequestAdmission, type Asse
 export {
   storedBodyDigest,
   type AnsweredCarriedBody,
+  type AnsweredOpenedNotice,
   type AnsweredOutputRow,
   type AnsweredRequestNoter,
   type AnsweredRequestReceipt,

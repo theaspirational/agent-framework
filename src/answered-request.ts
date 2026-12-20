@@ -33,6 +33,24 @@ export interface WithheldCarriedBody {
   readonly reason: WithheldReason;
 }
 
+/**
+ * A channel notice the framework itself wrote when the stream's own confirmed
+ * send opened a closed channel (`opened-by-reply`), heard at one of the same
+ * stream's tool boundaries and handed whole, as stored, to the continuation
+ * request that stream then sent. Kept apart from `carried`: it is no part of
+ * the opening request, and names no other row. The digest is
+ * `storedBodyDigest` of the row as stored, checked unchanged when it was
+ * written, when it was heard, and when the receipt was made.
+ */
+export interface AnsweredOpenedNotice {
+  readonly messageId: MessageId;
+  readonly sequence: number;
+  readonly digest: string;
+  /** The send's confirmed destination, which is the channel the notice says opened. */
+  readonly serverId: string;
+  readonly channelId: string;
+}
+
 /** @deprecated No output evidence is collected. */
 export interface AnsweredOutputRow {
   readonly messageId: MessageId;
@@ -56,10 +74,21 @@ export interface AnsweredRequestReceipt {
    * framework's own channel path (an MCPL send whose result names a channel
    * the registry resolves, or a channel publish or drafts resend the server
    * acknowledged `delivered`), with no script, unconfirmed send or mid-stream
-   * arrival before it. A skip_reply alone, or after a send whose delivery the
+   * arrival before it. The one row heard mid-stream that is no arrival is the
+   * framework's own `opened-by-reply` notice of an open that one of those
+   * confirmed sends caused, handed unchanged to the stream's continuation
+   * (`openedByReply`). A skip_reply alone, or after a send whose delivery the
    * framework can't confirm, gives no receipt.
    */
   readonly stopReason: 'end_turn' | 'stop_sequence' | 'skip_reply_after_delivery';
+  /**
+   * Present only when non-empty: the framework's own `opened-by-reply`
+   * notices for this agent that this stream's continuation carried
+   * (AnsweredOpenedNotice). A host must still check that each is stored as
+   * the digest says on the receipt's branch; nothing else of the window is
+   * vouched for by it, and nothing in it says the model read the notice.
+   */
+  readonly openedByReply?: readonly AnsweredOpenedNotice[];
 }
 
 /** A post-completion observer; a returned promise is observed but not awaited. */
@@ -169,7 +198,11 @@ const NO_OUTPUT = Object.freeze([]);
 
 export function answeredRequestReceipt(
   agentName: string, evidence: AnsweredRequestEvidence, stopReason: AnsweredRequestReceipt['stopReason'],
+  openedByReply: readonly AnsweredOpenedNotice[] = [],
 ): AnsweredRequestReceipt {
   const { namespace, branch, compileId, carried, withheld } = evidence;
-  return Object.freeze({ agentName, namespace, branch, compileId, carried, withheld, output: NO_OUTPUT, stopReason });
+  return Object.freeze({
+    agentName, namespace, branch, compileId, carried, withheld, output: NO_OUTPUT, stopReason,
+    ...(openedByReply.length > 0 ? { openedByReply: Object.freeze(openedByReply.map((n) => Object.freeze({ ...n }))) } : {}),
+  });
 }

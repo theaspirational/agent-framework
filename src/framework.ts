@@ -181,7 +181,8 @@ import type { WorkspaceModule } from './modules/workspace/index.js';
 import { Refusal, errnoCode, errnoWayOn, systemWords } from './modules/workspace/answers.js';
 import { TOOL_RESULT_GUARD_AUDIT_STATE, type ToolResultGuard, type WithheldSpill } from './tool-result-guard.js';
 import { AssembledRequestRefusedError, ON_ASSEMBLED_ADMISSION_REFUSAL } from './assembled-admission.js';
-import { answeredRequestReceipt, type AnsweredRequestEvidence } from './answered-request.js';
+import { answeredRequestReceipt, storedBodyDigest, type AnsweredOpenedNotice, type AnsweredRequestEvidence } from './answered-request.js';
+import { isDeepStrictEqual } from 'node:util';
 import {
   goesNative,
   nonErrorResultText,
@@ -1118,7 +1119,7 @@ import type {
   ChannelsChangedParams,
   ChannelsIncomingParams,
 } from './mcpl/types.js';
-import type { ContextInjection, ContextStrategy, ThinkingBinding } from '@animalabs/context-manager';
+import type { BranchRef, ContextInjection, ContextStrategy, ThinkingBinding } from '@animalabs/context-manager';
 import { formatZonedDateTime, resolveTimeZone } from './timezone.js';
 import { storeBlobCacheSize } from './store-blob-cache.js';
 import { CLOCK_ROW_KIND, clockStampOf, planClock, takesClockBefore } from './clock-rows.js';
@@ -1995,6 +1996,15 @@ const sendHoldAt = (sends: SendsReached, to: ChannelRef | null): SendHold | unde
 };
 
 const SEND_REACH = new WeakMap<ToolResult, SendReach>();
+
+/** A settled send's confirmed destination: the framework's own channel path marked it delivered to a channel
+ *  (SEND_REACH), and it is no error or refusal. Undefined for anything else. */
+const confirmedSendReach = (tc: CompletedToolCall): ChannelRef | undefined => {
+  const reach = SEND_REACH.get(tc.result);
+  return reach?.kind === 'channel' && reach.delivered && tc.result.isError !== true && tc.result.refused !== true ? reach.to : undefined;
+};
+
+const sameBranchRef = (a: BranchRef, b: BranchRef): boolean => a.id === b.id && a.name === b.name && a.created === b.created;
 
 const publishReach = (outcomes: readonly PublishOutcome[]): SendReach => {
   const posted = outcomes.filter((o) => o.status !== 'failed');
@@ -4609,6 +4619,40 @@ type ContinuationDrop =
  *  (recordChannelAutoOpenNotice). */
 type ChannelOpenedCause = 'subscription-policy' | 'opened-by-delivery' | 'opened-by-reply';
 
+/**
+ * An `opened-by-reply` notice as the framework wrote it for the agent whose confirmed send opened the channel
+ * (noteReplyOpenNotice): the row, its agent, the channel it names, the stored row's digest and body, and the
+ * branch it was stored on. Kept by the send's result, so only a stream that holds that result reaches it.
+ */
+interface ReplyOpenNotice {
+  readonly id: MessageId;
+  readonly agentName: string;
+  readonly to: ChannelRef;
+  readonly digest: string;
+  readonly participant: string;
+  readonly content: readonly ContentBlock[];
+  readonly branch: BranchRef;
+}
+
+/** What a stream with answer evidence saw of its sends at its settled tool boundaries (noteStreamSends). */
+interface StreamSendRecord {
+  streamId: number;
+  delivered: number;
+  doubt: boolean;
+}
+
+/**
+ * Kept beside a stream's StreamSendRecord, apart from what its opening request carried: the results of its
+ * confirmed sends (`sends`), its own `opened-by-reply` notices a boundary heard, waiting for that boundary to hand
+ * them to the continuation (`heard`, confirmOpenNotices), and the ones it handed over whole and as stored
+ * (`carried`).
+ */
+interface StreamOpenNotices {
+  sends: ToolResult[];
+  heard: Map<MessageId, ReplyOpenNotice & { sequence: number }>;
+  carried: Array<ReplyOpenNotice & { sequence: number }>;
+}
+
 /** A channel notice as its builder returns it: its text, its metadata, whom
  *  it's addressed to (none: where addMessage delivers an unrouted message),
  *  and what its log line says. A reader's notice that says the primary was
@@ -5725,9 +5769,15 @@ export class AgentFramework {
   private readonly streamAnswerEvidence = new WeakMap<YieldingStream, AnsweredRequestEvidence>();
   /** Per stream with answer evidence, what its settled tool boundaries saw of its explicit sends (noteStreamSends):
    *  how many the framework's own delivery path confirmed delivered (SEND_REACH), and whether any send it can't
-   *  vouch for, any script that may have sent, or any arrival heard mid-stream came first. Read only when a
+   *  vouch for, any script that may have sent, or any arrival heard mid-stream came first. The stream's own
+   *  opened-by-reply notice, handed whole to its continuation, is no arrival (streamOpenNotices). Read only when a
    *  skip_reply ends the stream (giveDeliveredSkipReceipt). */
-  private readonly streamSendEvidence = new WeakMap<YieldingStream, { streamId: number; delivered: number; doubt: boolean }>();
+  private readonly streamSendEvidence = new WeakMap<YieldingStream, StreamSendRecord>();
+  /** Per stream with send evidence, its confirmed sends and own opened-by-reply notices (StreamOpenNotices). */
+  private readonly streamOpenNotices = new WeakMap<YieldingStream, StreamOpenNotices>();
+  /** By the send whose confirmed open it tells of, each `opened-by-reply` notice the framework wrote for the
+   *  agent that sent (noteReplyOpenNotice). Reached only through a stream's own delivered sends (heardOpenNotice). */
+  private readonly replyOpenNotices = new WeakMap<ToolResult, ReplyOpenNotice[]>();
   /** Per pending round's blocks (pendingAssistantBlocks' value), what membrane held as that round's reply
    *  (`roundContent`, its results left out); null where the round has no `roundContent` (XML or fallback). Keyed by
    *  the blocks themselves, so it goes wherever they go. */
@@ -21113,8 +21163,13 @@ export class AgentFramework {
             if (turnTrigger) this.turnPrompts.delete(turnTrigger);
           }
 
-          // What this settled round says of the stream's sends, for a skip_reply that may end it.
-          if (currentState.stream) this.noteStreamSends(currentState.stream, currentState.toolResults, heard.length > 0);
+          // What this settled round says of the stream's sends, for a skip_reply that may end it. The stream's own
+          // opened-by-reply notices aren't arrivals it heard, while they wait to be handed to its continuation
+          // (heardOtherThanOwnNotices, confirmOpenNotices); anything else heard is.
+          if (currentState.stream) {
+            const other = this.heardOtherThanOwnNotices(agent, currentState.stream, currentState.toolResults, heard);
+            this.noteStreamSends(currentState.stream, currentState.toolResults, other);
+          }
 
           // Check if any tool result requested endTurn
           const shouldEndTurn = currentState.toolResults.some(tc => tc.result.endTurn);
@@ -21404,6 +21459,10 @@ export class AgentFramework {
               submitted,
               midTurnInjections.length > 0 ? { injectedMessages } : undefined,
             );
+            // The stream's own opened-by-reply notices this boundary heard go to its continuation only as handed
+            // here: whole and as stored, to a stream that carries injected messages, with the hand-off vouched.
+            this.confirmOpenNotices(agent, currentState.stream, midTurnInjections, injectedMessages,
+              currentState.supportsInjectedMessages === true && vouched);
             // RFC-006 §3.3: consumption is determined at assembly, and this
             // is assembly too when the stream carries the injected messages
             // into its next request. Without the mark they would sit above
@@ -27752,9 +27811,14 @@ export class AgentFramework {
     serverId: string,
     channels: Array<{ channelId: string; label?: string }>,
     cause: ChannelOpenedCause,
-  ): void {
-    if (channels.length === 0) return;
-    this.writeChannelNotices(this.channelOpenedNotices(agentName, serverId, channels, cause), `auto-open notice (${cause})`, 'recordChannelAutoOpenNotice');
+  ): MessageId | undefined {
+    if (channels.length === 0) return undefined;
+    const notices = this.channelOpenedNotices(agentName, serverId, channels, cause);
+    const written = this.writeChannelNotices(notices, `auto-open notice (${cause})`, 'recordChannelAutoOpenNotice');
+    // The reader's own notice, where it was stored: the last, addressed to the agent whose send opened them.
+    const reader = notices.at(-1);
+    return agentName && reader?.target && 'forAgent' in reader.target && reader.target.forAgent === agentName
+      ? written.at(-1) || undefined : undefined;
   }
 
   /**
@@ -27773,18 +27837,21 @@ export class AgentFramework {
    * inside a live turn is stored and presented as any write is, rather than
    * appended to the context manager straight.
    */
-  private writeChannelNotices(notices: readonly ChannelNotice[], what: string, writer: string): void {
+  private writeChannelNotices(notices: readonly ChannelNotice[], what: string, writer: string): Array<MessageId | undefined> {
     let allWritten = true;
+    const ids: Array<MessageId | undefined> = [];
     for (const notice of notices) {
       const text = allWritten || notice.untold === undefined ? notice.text : notice.untold;
       try {
-        this.addMessage('user', [{ type: 'text', text }], notice.metadata, notice.target);
+        ids.push(this.addMessage('user', [{ type: 'text', text }], notice.metadata, notice.target));
         console.error(`[channel] ${what} -> ${notice.told}: ${notice.shown}`);
       } catch (err) {
         allWritten = false;
+        ids.push(undefined);
         console.error(`${writer} failed:`, err);
       }
     }
+    return ids;
   }
 
   /**
@@ -30721,7 +30788,10 @@ export class AgentFramework {
     const startTime = Date.now();
     const requestId = `${agent.name}-${startTime}-${Math.random().toString(36).slice(2, 8)}`;
     const myStreamId = agent.streamId;
-    if (this.streamAnswerEvidence.has(stream)) this.streamSendEvidence.set(stream, { streamId: myStreamId, delivered: 0, doubt: false });
+    if (this.streamAnswerEvidence.has(stream)) {
+      this.streamSendEvidence.set(stream, { streamId: myStreamId, delivered: 0, doubt: false });
+      this.streamOpenNotices.set(stream, { sends: [], heard: new Map(), carried: [] });
+    }
     const myIncarnation = this.registry.ref(agent.name).incarnation;
     // Membrane's usage events are cumulative across the stream's tool loop,
     // so the latest is everything the stream has been billed for so far:
@@ -38171,11 +38241,158 @@ export class AgentFramework {
       if (tc.name === CODE_EXECUTION_TOOL_NAME) {
         record.doubt = true;
       } else if (isSendCall({ name: tc.name, input: tc.input })) {
-        const reach = SEND_REACH.get(tc.result);
-        if (reach?.kind === 'channel' && reach.delivered && tc.result.isError !== true && tc.result.refused !== true) record.delivered++;
-        else record.doubt = true;
+        if (confirmedSendReach(tc) !== undefined) {
+          record.delivered++;
+          this.streamOpenNotices.get(stream)?.sends.push(tc.result);
+        } else {
+          record.doubt = true;
+        }
       }
     }
+  }
+
+  /**
+   * A confirmed open of a closed channel caused by an agent's own send: the `opened-by-reply` notice the framework
+   * just wrote for that agent (recordChannelAutoOpenNotice), kept by the send's result with what it was as stored:
+   * its digest, participant and body, and the branch it was stored on. Only a notice stored in that agent's own
+   * window, whose inputs name this open (that server, that one channel, `opened-by-reply`), is kept; any other is
+   * never vouched for.
+   */
+  private noteReplyOpenNotice(agentName: string, send: ToolResult, to: ChannelRef, id: MessageId): void {
+    try {
+      const agent = this.agents.get(agentName);
+      if (!agent) return;
+      const cm = agent.getContextManager();
+      const row = cm.getMessage(id);
+      const passOn = channelNoticePassOn(row?.metadata);
+      if (!row || passOn?.notice !== 'channel-opened' || passOn.cause !== 'opened-by-reply' || passOn.serverId !== to.serverId
+        || passOn.channels.length !== 1 || passOn.channels[0]!.channelId !== to.channelId) return;
+      const notices = this.replyOpenNotices.get(send) ?? [];
+      notices.push(Object.freeze({
+        id, agentName, to: Object.freeze({ serverId: to.serverId, channelId: to.channelId }),
+        digest: storedBodyDigest([row]), participant: row.participant, content: structuredClone(row.content),
+        branch: Object.freeze({ ...cm.currentBranchRef() }),
+      }));
+      this.replyOpenNotices.set(send, notices);
+    } catch (error) {
+      console.error(`[answered-request] ${agentName}: couldn't keep the notice of the channel its send opened; it counts as an arrival:`, error);
+    }
+  }
+
+  /**
+   * How many of what a stream's boundary heard are anything but that stream's own opened-by-reply notices
+   * (heardOpenNotice): each such notice waits, in the stream's record, for the boundary to hand it to the
+   * continuation (confirmOpenNotices). A stream without answer evidence keeps no record, and everything counts.
+   */
+  private heardOtherThanOwnNotices(
+    agent: Agent, stream: YieldingStream, results: readonly CompletedToolCall[],
+    heard: ReadonlyArray<{ id: MessageId; participant: string; content: ContentBlock[] }>,
+  ): boolean {
+    const record = this.streamOpenNotices.get(stream);
+    if (!record) return heard.length > 0;
+    const sends = [...record.sends, ...results.filter((tc) => isSendCall({ name: tc.name, input: tc.input }) && confirmedSendReach(tc) !== undefined)
+      .map((tc) => tc.result)];
+    let other = false;
+    for (const row of heard) {
+      const notice = this.heardOpenNotice(agent, sends, row);
+      if (notice) record.heard.set(row.id, notice);
+      else other = true;
+    }
+    return other;
+  }
+
+  /**
+   * A heard row as the stream's own opened-by-reply notice: one the framework wrote (noteReplyOpenNotice) for this
+   * agent, kept by one of the stream's confirmed sends, whose confirmed destination is the channel the notice
+   * names; on the branch it was stored on, still stored as written (same digest), and heard as stored. Anything
+   * short of that is null, and the row is an arrival. Neither a row's text, its participant nor its metadata alone
+   * makes it one: a row the framework didn't write, or wrote for another send, agent or stream, isn't found.
+   */
+  private heardOpenNotice(
+    agent: Agent, sends: readonly ToolResult[], row: { id: MessageId; participant: string; content: ContentBlock[] },
+  ): (ReplyOpenNotice & { sequence: number }) | null {
+    try {
+      for (const send of sends) {
+        const notice = this.replyOpenNotices.get(send)?.find((n) => n.id === row.id);
+        if (!notice) continue;
+        const reach = SEND_REACH.get(send);
+        if (notice.agentName !== agent.name || reach?.kind !== 'channel' || !reach.delivered
+          || destinationKey(reach.to) !== destinationKey(notice.to)) return null;
+        const stored = this.storedOpenNotice(agent, notice, notice.branch);
+        if (!stored || row.participant !== stored.participant || !isDeepStrictEqual(row.content, stored.content)) return null;
+        return { ...notice, sequence: stored.sequence };
+      }
+    } catch (error) {
+      console.error(`[answered-request] ${agent.name}: couldn't read a heard notice; it counts as an arrival:`, error);
+    }
+    return null;
+  }
+
+  /** The notice's row, where it's still stored as written (same digest, participant and body) on `branch`, the
+   *  manager's current branch; else null. */
+  private storedOpenNotice(agent: Agent, notice: ReplyOpenNotice, branch: BranchRef): StoredMessage | null {
+    const cm = agent.getContextManager();
+    const current = cm.currentBranchRef();
+    if (!sameBranchRef(current, notice.branch) || !sameBranchRef(current, branch)) return null;
+    const row = cm.getMessage(notice.id);
+    if (!row || storedBodyDigest([row]) !== notice.digest || row.participant !== notice.participant
+      || !isDeepStrictEqual(row.content, notice.content)) return null;
+    return row;
+  }
+
+  /**
+   * The resumed boundary's hand-off: each of the stream's own opened-by-reply notices it heard counts as carried
+   * by the continuation only where the boundary handed it there exactly as stored (its participant and body), to
+   * a stream that carries injected messages, with the hand-off vouched (`carried`). One that wasn't, or that has
+   * changed since it was heard, leaves the stream in doubt.
+   */
+  private confirmOpenNotices(
+    agent: Agent, stream: YieldingStream,
+    injections: ReadonlyArray<{ id?: MessageId }>,
+    handed: ReadonlyArray<{ participant: string; content: ContentBlock[] }>,
+    carried: boolean,
+  ): void {
+    const record = this.streamOpenNotices.get(stream);
+    if (!record || record.heard.size === 0) return;
+    const sendRecord = this.streamSendEvidence.get(stream);
+    for (const notice of record.heard.values()) {
+      const i = injections.findIndex((injection) => injection.id === notice.id);
+      const sent = i >= 0 ? handed[i] : undefined;
+      let stored: StoredMessage | null = null;
+      try {
+        stored = this.storedOpenNotice(agent, notice, notice.branch);
+      } catch {
+        stored = null;
+      }
+      if (carried && sent && stored && sent.participant === stored.participant && isDeepStrictEqual(sent.content, stored.content)) {
+        record.carried.push(notice);
+      } else if (sendRecord) {
+        sendRecord.doubt = true;
+      }
+    }
+    record.heard.clear();
+  }
+
+  /**
+   * The receipt's opened-by-reply notices (AnsweredOpenedNotice): those the stream's continuations carried, each
+   * still stored as written on the branch the answered request was compiled on. Null where one no longer is, or
+   * where a heard notice was never handed to a continuation.
+   */
+  private answeredOpenNotices(agent: Agent, record: StreamOpenNotices | undefined, branch: BranchRef): AnsweredOpenedNotice[] | null {
+    if (!record) return [];
+    if (record.heard.size > 0) return null;
+    const notices: AnsweredOpenedNotice[] = [];
+    try {
+      for (const notice of record.carried) {
+        const stored = this.storedOpenNotice(agent, notice, branch);
+        if (!stored || stored.sequence !== notice.sequence) return null;
+        notices.push({ messageId: notice.id, sequence: notice.sequence, digest: notice.digest, serverId: notice.to.serverId, channelId: notice.to.channelId });
+      }
+    } catch (error) {
+      console.error(`[answered-request] ${agent.name}: couldn't read the notices its stream carried:`, error);
+      return null;
+    }
+    return notices;
   }
 
   /**
@@ -38191,22 +38408,31 @@ export class AgentFramework {
     agent: Agent, stream: YieldingStream, results: readonly CompletedToolCall[], admitted: boolean,
   ): void {
     const record = this.streamSendEvidence.get(stream);
+    const notices = this.streamOpenNotices.get(stream);
     this.streamSendEvidence.delete(stream);
+    this.streamOpenNotices.delete(stream);
     const enders = results.filter((tc) => tc.result.endTurn);
     const skipped = enders.length > 0 && enders.every((tc) => tc.name === 'skip_reply');
     const settled = results.every((tc) => tc.result.isError !== true && tc.result.refused !== true && tc.result.success !== false);
-    const confirmed = !!record && record.delivered > 0 && !record.doubt;
+    // A heard notice of the stream's own that no continuation carried (the boundary that heard it ended the turn)
+    // is an arrival the stream never answered.
+    const confirmed = !!record && record.delivered > 0 && !record.doubt && (notices?.heard.size ?? 0) === 0;
     this.giveAnsweredReceipt(agent, stream, record?.streamId ?? -1,
-      skipped && settled && admitted && confirmed ? 'skip_reply_after_delivery' : undefined);
+      skipped && settled && admitted && confirmed ? 'skip_reply_after_delivery' : undefined, notices);
   }
 
   /** Consume the evidence once, delivering only for a natural completion, or a skip_reply after confirmed delivery
-   *  (giveDeliveredSkipReceipt, the only caller that names that end). */
-  private giveAnsweredReceipt(agent: Agent, stream: YieldingStream, streamId: number, stopReason?: string): void {
+   *  (giveDeliveredSkipReceipt, the only caller that names that end). Either names the stream's own opened-by-reply
+   *  notices its continuations carried (answeredOpenNotices); a skip whose notices no longer hold gives nothing. */
+  private giveAnsweredReceipt(
+    agent: Agent, stream: YieldingStream, streamId: number, stopReason?: string,
+    record: StreamOpenNotices | undefined = this.streamOpenNotices.get(stream),
+  ): void {
     const evidence = this.streamAnswerEvidence.get(stream);
     if (!evidence) return;
     this.streamAnswerEvidence.delete(stream);
     this.streamSendEvidence.delete(stream);
+    this.streamOpenNotices.delete(stream);
     if (stopReason !== 'end_turn' && stopReason !== 'stop_sequence' && stopReason !== 'skip_reply_after_delivery') return;
     if (this.agents.get(agent.name) !== agent || agent.streamId !== streamId) return;
     const failed = (error: unknown) => {
@@ -38214,7 +38440,9 @@ export class AgentFramework {
     };
     try {
       if (agent.getContextManager().getStrategy?.() !== evidence.strategy) return;
-      void Promise.resolve(evidence.notify(answeredRequestReceipt(agent.name, evidence, stopReason))).catch(failed);
+      const notices = this.answeredOpenNotices(agent, record, evidence.branch);
+      if (notices === null && stopReason === 'skip_reply_after_delivery') return;
+      void Promise.resolve(evidence.notify(answeredRequestReceipt(agent.name, evidence, stopReason, notices ?? []))).catch(failed);
     } catch (error) {
       failed(error);
     }
@@ -43045,12 +43273,15 @@ export class AgentFramework {
                   console.error(
                     `[channel] ${agentName}: explicit ${toolName} into closed channel ${target} — opened (send implies engagement)`,
                   );
-                  this.recordChannelAutoOpenNotice(
+                  const opened = { serverId: channelServerId ?? serverId, channelId: channelId ?? target };
+                  const noticeId = this.recordChannelAutoOpenNotice(
                     agentName,
-                    channelServerId ?? serverId,
-                    [{ channelId: channelId ?? target, label }],
+                    opened.serverId,
+                    [{ channelId: opened.channelId, label }],
                     'opened-by-reply',
                   );
+                  // Kept by this send's result, the one its stream's boundary settles (noteStreamSends).
+                  if (noticeId && sendingTurn) this.noteReplyOpenNotice(agentName, toolResult, opened, noticeId);
                 } else if (status === 'open-failed') {
                   // A reply's open that would have opened a channel not
                   // selected open, and failed, is told to the agent, with how

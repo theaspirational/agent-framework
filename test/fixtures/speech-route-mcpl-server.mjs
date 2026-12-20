@@ -15,6 +15,7 @@
 //   {"op":"send-mode","mode":"delivered"|"no-channel"|"pilot"|"error"|"hang","answers"?:channelId}  (SEND_TOOL=1; SEND_TOOL_NAME names the tool, send_message by default;
 //    "pilot" answers {result,msg,id} with no channelId unless "answers" names one)
 //   {"op":"history","channelId":…,"history":[ChannelIncomingMessage…]}
+// CLOSED_CHANNELS (comma-separated ids) registers those channels closed.
 // Host-side channels/publish and channels/open calls are recorded to
 // STATUS_PATH as JSONL ({event:'publish', channelId, text, messageId}).
 import { appendFileSync } from 'node:fs';
@@ -30,6 +31,9 @@ const CHANNELS = process.env.CHANNELS
       { id: 'discord:g1:room', label: '#room (Guild One)' },
       { id: 'discord:g1:general', label: '#general (Guild One)' },
     ];
+
+// CLOSED_CHANNELS: comma-separated ids of CHANNELS registered closed (initiallyOpen false); the rest register open.
+const closedChannels = (process.env.CLOSED_CHANNELS ?? '').split(',').filter(Boolean);
 
 const log = (event, extra = {}) => {
   if (!statusPath) return;
@@ -187,7 +191,7 @@ rl.on('line', (line) => {
       method: 'channels/register',
       params: {
         channels: CHANNELS.map((c) => ({
-          id: c.id, type: 'discord', label: c.label, direction: c.direction ?? 'bidirectional', initiallyOpen: true,
+          id: c.id, type: 'discord', label: c.label, direction: c.direction ?? 'bidirectional', initiallyOpen: !closedChannels.includes(c.id),
         })),
       },
     });
