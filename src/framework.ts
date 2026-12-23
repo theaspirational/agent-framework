@@ -34759,7 +34759,7 @@ export class AgentFramework {
       // element byte-identically to the live injection.
       toolName: tc.name,
       content: spilled.get(tc.id)!.text,
-      isError: tc.result.isError,
+      isError: !!tc.result.isError,
     }));
     // A withheld round's stubs carry the guard's notice and place beside the
     // fields they keep, so under a bound their fields are cut within the
