@@ -1,0 +1,1 @@
+- A successful tool result is stored with `isError: false`, as its live copy is sent, when the tool left the flag out. The recompiled Anthropic request now carries the same `is_error` as the live one. Results already stored are unchanged.
