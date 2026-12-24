@@ -25,6 +25,7 @@ type Internals = {
   agents: Map<string, unknown>;
   turnRouting: Map<string, { typing?: ChannelRef }>;
   openLogical: Map<string, unknown>;
+  redoStacks: Map<string, unknown>;
   recordTurnCheckpoint(agentName: string): unknown;
   noticeHeadMoves(agent: unknown): void;
 };
@@ -384,18 +385,23 @@ test("a continuation the inference policy drops ends its turn, which stops its o
 test("a handed-on turn whose continuation's start throws before its request is built stops its own channel, and the turn ends", async (t) => {
   const w = await world(t);
   w.framework.channels!.startTyping(bGeneral);
-  // A continuation records no checkpoint (#1013), so the throw comes from the
-  // head-move notice, a step every start takes before its request is built.
-  const notice = w.i.noticeHeadMoves.bind(w.i);
-  let notices = 0;
-  w.i.noticeHeadMoves = (of: unknown) => {
-    if (++notices === 2) throw new Error('zz head-move notice failed');
-    notice(of);
+  // A continuation records no checkpoint (#1013), so the failure goes into
+  // the step after it, which every start runs before it builds a request:
+  // clearing the agent's redo stack.
+  const restarted = (): boolean => w.traces.some((e) => e.type === 'inference:stream_restarted');
+  const clearRedo = w.i.redoStacks.delete.bind(w.i.redoStacks);
+  let thrown = false;
+  w.i.redoStacks.delete = (name: string) => {
+    if (!thrown && name === 'scout' && restarted()) {
+      thrown = true;
+      throw new Error('zz redo clear failed');
+    }
+    return clearRedo(name);
   };
   w.membrane.next('scout', restarts());
   w.wake('scout', aGeneral);
-  await until('the restart', () => w.traces.some((e) => e.type === 'inference:stream_restarted'));
-  await until('the turn to end', () => notices >= 2 && w.turnEnded('scout'));
+  await until('the restart', restarted);
+  await until('the turn to end', () => thrown && w.turnEnded('scout'));
   await afterTeardown();
   assert.equal(w.stopsAt(aGeneral), 1, w.typing.join(', '));
   assert.equal(w.stopsAt(bGeneral), 0, w.typing.join(', '));
