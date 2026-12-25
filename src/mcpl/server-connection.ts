@@ -15,6 +15,7 @@ import { openTransport, STDERR_END_WAIT_MS, isOperatorOnlyHostCommands, type Mcp
 import { maskNegotiatedCapabilities } from './capability-mask.js';
 import { CapabilityGrant, expandAdvertisementShorthand } from './capability-grant.js';
 import { CAPABILITY_DISABLED, boundedForLog, describeCause } from './errors.js';
+import { DEFAULT_REQUEST_TIMEOUT_MS } from './answer-wait.js';
 import { logDetail, logValue, logValueRedacted, loggedCode } from './log-value.js';
 import { jsonKind, readEnvelope } from '../jsonrpc-envelope.js';
 import {
@@ -138,13 +139,6 @@ function closeReasonText(info: TransportCloseInfo): string {
   if (info.reasonFromPeer) return 'websocket closed';
   return info.reason ?? 'unknown';
 }
-
-/** Default per-request timeout in milliseconds (see McplServerConfig.requestTimeoutMs).
- *  A live-but-wedged server (accepts requests, never answers, never closes its
- *  transport) would otherwise freeze the awaiting agent turn forever — no
- *  endTurn, no further wakes, zero errors anywhere. 60s is generous for real
- *  tool work while still bounding the hang. */
-const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 
 /** MCP protocol version used in the initialize handshake: the only revision
  *  this legacy engine offers or accepts. */

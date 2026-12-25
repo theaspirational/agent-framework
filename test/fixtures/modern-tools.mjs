@@ -25,6 +25,8 @@ export function createServer(opts = {}) {
       ...(opts.supportedProtocolVersions ? { supportedProtocolVersions: opts.supportedProtocolVersions } : {}),
     },
   );
+  server.registerTool('waits', { description: 'Wait and answer', inputSchema: obj({ timeoutMs: { type: 'number' } }) },
+    async () => ({ content: [{ type: 'text', text: 'waited' }] }));
   server.registerTool('echo', { description: 'Echo text back', inputSchema: obj({ text: { type: 'string' } }) },
     async (args) => ({ content: [{ type: 'text', text: `echo:${args.text}` }] }));
   server.registerTool('structured_only', { description: 'Only structured content', inputSchema: obj() },

@@ -100,6 +100,14 @@ test('modern tools are listed under the prefix, and status names family, revisio
   });
 });
 
+test("a tool with a timeout of its own names this host's wait, and that a modern server is asked to cancel", async () => {
+  await withModern(async ({ framework }) => {
+    const waits = framework.getAllTools().find((t) => t.name === 'mcpl--modern--waits')!.description;
+    assert.equal(waits, 'Wait and answer\nThis host waits at most 60 seconds for this tool\'s answer, even if `timeoutMs` is longer. ' +
+      'It then asks the server to cancel, but what the call started may go on.');
+  });
+});
+
 test('direct path: data stays the raw content; tool errors fail; structured by presence', async () => {
   await withModern(async ({ framework }) => {
     const only = await framework.executeToolCall(call('mcpl--modern--structured_only'));

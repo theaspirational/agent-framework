@@ -488,6 +488,9 @@ export interface McplServerConfig {
    * of the call, and must be an integer from 1 to 2^31−1. It can't be
    * disabled: the SDK reads 0 as "time out now". At the deadline
    * cancellation is requested and the outcome is unknown.
+   *
+   * A tool offered to the model whose input schema has a timeout property of
+   * its own gets this number in its description (describeAnswerWait).
    */
   requestTimeoutMs?: number;
 

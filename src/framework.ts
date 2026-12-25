@@ -1078,6 +1078,7 @@ const settingBoolean = (name: string, value: unknown): boolean => {
 
 
 import { CheckpointManager } from './mcpl/checkpoint-manager.js';
+import { describeAnswerWait } from './mcpl/answer-wait.js';
 import { isToolAllowed } from './mcpl/tool-policy.js';
 import { asCalled, cutOffRefusal, markedInputRefusal, toolArgsProblems } from './tool-args.js';
 import { cutOffRound, type CutOffCall } from './cut-off-round.js';
@@ -42596,7 +42597,7 @@ export class AgentFramework {
           if (offered) {
             staged.tools.push({
               name: namespacedName,
-              description: tool.description ?? '',
+              description: describeAnswerWait(tool, config),
               inputSchema: schema,
             });
           }
@@ -42644,7 +42645,7 @@ export class AgentFramework {
           if (declaredClasses) toolClasses.set(namespacedName, declaredClasses);
           modernTools.push({
             name: namespacedName,
-            description: tool.description ?? '',
+            description: describeAnswerWait(tool, { requestTimeoutMs: config?.requestTimeoutMs, cancels: true }),
             inputSchema: tool.inputSchema as import('./types/index.js').ToolDefinition['inputSchema'],
           });
         }

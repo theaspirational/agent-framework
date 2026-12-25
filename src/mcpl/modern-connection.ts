@@ -90,10 +90,10 @@ import { HeldStderr, STDERR_END_WAIT_MS, StdioTransport, type McplTransport, typ
 import { McplProtocolVersionError, McplRequestError, McplUnreapedLaunchError, stderrTailOf, withStderr } from './server-connection.js';
 import { LEGACY_MCP_PROTOCOL_VERSION, MAX_TIMER_MS, MODERN_HTTP_PROTOCOL_VERSIONS, MODERN_MCP_PROTOCOL_VERSION, checkServerConfig, describeCredentialError, logDroppedLine, maskedError, noteDialSent, redactServerText, redactedData, serverInfoOf, serverTextRedactor, type McpServerInfo, type ServerTextRedactor } from './protocol-family.js';
 import type { McplServerConfig, McpToolDefinition } from './types.js';
+import { DEFAULT_REQUEST_TIMEOUT_MS } from './answer-wait.js';
 import { boundedForLog } from './errors.js';
 import { logDetail, logValue, logValueRedacted, loggedCode } from './log-value.js';
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 /** Bound on each request of establishing the connection (`server/discover`,
  *  and over HTTP `initialize`), like the legacy engine's initialize timeout. */
 const CONNECT_TIMEOUT_MS = 30_000;
