@@ -552,6 +552,17 @@ export interface FrameworkConfig {
    */
   unpromptedChannel?: string | null;
 
+  /**
+   * The console surfaces on which the host itself shows an agent's plain
+   * speech, by the `source` of their `external-message` events, e.g. `['tui']`.
+   * A reply with no channel to go to, in a turn whose latest input came from
+   * one of them, has been read there, so the agent gets no
+   * `[send-undeliverable]` notice for it. The log line and the
+   * `mcpl:speech-route-failed` trace stay. A turn with any other latest input
+   * gets its notice as before. Left out, no surface counts as one.
+   */
+  speechSurfaces?: readonly string[];
+
   /** EventGate config. If omitted, all events trigger inference (unchanged default). */
   gate?: GateOptions;
   /**
