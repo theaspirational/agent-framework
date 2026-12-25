@@ -438,19 +438,14 @@ const silenceCauseOf = (calls: Array<{ name: string; input?: unknown }>, sendSil
  * (AgentConfig.sendSilencing).
  */
 const draftsToolDescription = (sendSilencing: boolean): string =>
-  'Your held drafts: plain speech of yours that was NOT sent — held back ' +
+  'Your drafts: speech of yours that was NOT sent, held back ' +
   (sendSilencing ? 'because an explicit send in its turn may already have posted where it was going, ' : '') +
-  'because a routing prefix bounced, or because it had no destination. ' +
-  `Drafts are never published except by your own resend, and only you can list or act on them. Your ${KEEP_NEWEST} newest ` +
-  `drafts are always kept; an older one may be let go once ${Math.round(KEEP_IDLE_MS / 86_400_000)} days pass in which nothing happens to it. ` +
-  'A held draft that you leave alone for a whole turn is set aside when that turn ends, as dismiss does; one that ' +
-  'bounced, or that may already have been posted, is left open. ' +
-  'list: your open drafts, newest first. read: drafts in full, with every delivery attempt. ' +
-  'resend: publish drafts verbatim, in the order given, to one destination ("#channel", "@person" or a ' +
-  'channel id) — an explicit send, like send_message; it stops at the first draft not confirmed delivered. ' +
-  'A draft already delivered returns its receipt instead of sending again. If an earlier attempt may ' +
-  'already have been posted (its outcome is unknown), resend needs confirmDuplicate: true. dismiss: set ' +
-  'drafts aside (your history keeps the words). A field you are not using may be omitted or passed as null.';
+  'because a routing prefix bounced, or because it had no destination. Only you see them, and only your resend publishes ' +
+  `them. Your ${KEEP_NEWEST} newest are kept; an older one may go once nothing happens to it for ${Math.round(KEEP_IDLE_MS / 86_400_000)} days. ` +
+  'One that you leave alone for a whole turn is set aside when that turn ends, as by dismiss; one that bounced, or that may ' +
+  'already have been posted, stays open. list: the open ones, newest first. read: in full, with every delivery attempt. ' +
+  'resend: publish verbatim, in the order given, to one destination, an explicit send like send_message; it stops at the first ' +
+  'not confirmed delivered, and one already delivered returns its receipt. dismiss: set aside (your history keeps the words).';
 
 /**
  * Whether a call of one of these tools can change a round's routing

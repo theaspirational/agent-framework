@@ -295,13 +295,12 @@ const AUTHOR_SPEC_JSON_SCHEMA = { type: 'array', items: { type: 'string' } };
 const AUTHOR_SCHEMA = {
   ...AUTHOR_SPEC_JSON_SCHEMA,
   description:
-    'Only messages written by one of these authors (an array of names or ids). Matches, case-insensitively and exactly, ' +
-    'the author\'s display name or user id (a leading "@" or a <@id> mention is accepted), or the ' +
-    'stored participant for messages without author metadata — e.g. your own turns, under your name.',
+    'Only messages by these authors: exact display names or user ids, in any letter case, also as "@name" or <@id>. ' +
+    'Your own turns are under your name.',
 };
 const EXCLUDE_AUTHOR_SCHEMA = {
   ...AUTHOR_SPEC_JSON_SCHEMA,
-  description: 'Drop messages written by any of these authors (an array of names or ids). Same matching as `author`.',
+  description: 'Leave out messages by these authors, matched as `author`.',
 };
 
 export class HistoryModule implements Module {
@@ -719,97 +718,79 @@ export class HistoryModule implements Module {
       {
         name: 'stats',
         description:
-          'Orient before pulling raw history: per-channel message counts and token totals. ' +
-          'messageCountsAllTime is always all-time and all-channel-scope (the underlying index has no ' +
-          'range dimension) — it is NOT limited by from/to, only optionally filtered to one channelId. ' +
-          'tokenStatsForRange IS scoped to from/to when given. The two are reported separately, never ' +
-          'merged, because their range semantics differ.',
+          'Message counts per channel (messageCountsAllTime: always all time, whatever from/to say) and token ' +
+          'totals for the range (tokenStatsForRange). Use it to orient yourself before reading history.',
         inputSchema: {
           type: 'object' as const,
           properties: {
-            from: { type: 'string', description: 'ISO 8601 inclusive lower bound for tokenStatsForRange. Omit for open-ended.' },
-            to: { type: 'string', description: 'ISO 8601 inclusive upper bound for tokenStatsForRange. Omit for open-ended.' },
-            channelId: { type: 'string', description: 'Restrict both parts of the response to one channel. Accepts a channel label (e.g. "#general") or the raw internal channel id.' },
+            from: { type: 'string', description: 'ISO 8601, inclusive.' },
+            to: { type: 'string', description: 'ISO 8601, inclusive.' },
+            channelId: { type: 'string', description: 'Only this channel: its label (e.g. "#general") or its id.' },
           },
         },
       },
       {
         name: 'extract',
         description:
-          'Fetch raw, uncompressed messages for a time range and/or channel, paginated oldest-first. ' +
-          'Use after `stats` to pull the actual content. format:"text" flattens each message to a short ' +
-          'readable string (a call of a tool the framework names for sending, editing or saying a message, such as ' +
-          'send_message, as its name and its words when it carries words, such as "[telegram--send_message] …", its name ending ", error" when its result, stored after it, is flagged as an error; ' +
-          'other tool calls, tool results, thinking and images as bracketed labels, a tool result flagged as an error ending ", error"). ' +
-          'format:"raw" keeps structured content, including text, tool arguments and tool results, ' +
-          'but leaves out private thinking blocks, including in recognized copies of older extracts. ' +
-          'Two extra modes: (1) aroundId — pass a message id (e.g. from `search`) to get the conversation ' +
-          'around it: `before` messages before it, the message itself (anchor:true), and `after` messages ' +
-          'after it, in the anchor\'s own channel unless channelId/allChannels says otherwise; from/to/offset/limit ' +
-          'do not apply in this mode (at most before+after+1 messages). (2) author/excludeAuthor — keep only (or drop) messages by these ' +
-          'authors; this is filtered in-process over at most maxScan messages of the window, so a response ' +
-          'may report truncated:true with a `resume` object ({windowOffset, offset, afterId}) — repeat the call with ' +
-          'those fields added to continue exactly where it stopped. If messages were added or removed in the window ' +
-          'meanwhile, the resume re-anchors on afterId and says so (windowChanged), or fails loudly when it can\'t.' +
+          'Read past messages of a time range and/or channel, oldest first. format:"text" gives each message as ' +
+          'one short string: speech, words a tool sent as "[telegram--send_message] …", and other tool calls, results, ' +
+          'thinking and images as bracketed labels, which end ", error" where the result was one. ' +
+          'format:"raw" keeps the structured content with tool arguments and results, without private thinking. ' +
+          'With aroundId (e.g. from `search`): that message (anchor:true) with `before` messages before it and `after` after it, ' +
+          'in its own channel unless channelId or allChannels says otherwise; from/to/offset/limit don\'t apply then. ' +
+          'With author or excludeAuthor at most maxScan messages are looked through: on truncated:true repeat the call ' +
+          'with the fields of `resume` added. windowChanged:true says that messages were added or removed meanwhile.' +
           extractWindowNote,
         inputSchema: {
           type: 'object' as const,
           properties: {
-            from: { type: 'string', description: 'ISO 8601 inclusive lower bound. Omit for open-ended.' },
-            to: { type: 'string', description: 'ISO 8601 inclusive upper bound. Omit for open-ended.' },
-            channelId: { type: 'string', description: 'Restrict to one channel. Accepts a channel label (e.g. "#general") or the raw internal channel id.' },
+            from: { type: 'string', description: 'ISO 8601, inclusive.' },
+            to: { type: 'string', description: 'ISO 8601, inclusive.' },
+            channelId: { type: 'string', description: 'Only this channel: its label (e.g. "#general") or its id.' },
             author: AUTHOR_SCHEMA,
             excludeAuthor: EXCLUDE_AUTHOR_SCHEMA,
-            aroundId: { type: 'string', description: 'Message id to center on (as returned by search/extract; a "msg:<id>" hit id works too). Returns the surrounding conversation instead of a range.' },
-            before: { type: 'number', description: `With aroundId: messages to include before the anchor (default ${AROUND_DEFAULT}, cap ${AROUND_MAX}).` },
-            after: { type: 'number', description: `With aroundId: messages to include after the anchor (default ${AROUND_DEFAULT}, cap ${AROUND_MAX}).` },
-            allChannels: { type: 'boolean', description: 'With aroundId: interleave every channel around the anchor\'s time instead of staying in its channel (default false).' },
-            limit: { type: 'number', description: `Max messages to return (default ${EXTRACT_DEFAULT_LIMIT}, hard cap ${EXTRACT_MAX_LIMIT}). Must be a non-negative integer.` },
-            offset: { type: 'number', description: `Number of matching messages to skip (default 0, capped to ${NATIVE_OFFSET_MAX}). Must be a non-negative integer.` },
-            maxScan: { type: 'number', description: `With author/excludeAuthor: max window messages to examine (default ${EXTRACT_FILTER_DEFAULT_MAX_SCAN}, hard cap ${EXTRACT_FILTER_MAX_MAX_SCAN}).` },
-            windowOffset: { type: 'number', description: 'With author/excludeAuthor: resume a truncated scan at this position of the window — copy it from the previous response\'s `resume`.' },
-            seqMark: { type: 'number', description: 'With windowOffset and no channelId: copy it from `resume`. Lets a resume find messages added behind it since the previous call.' },
-            afterId: { type: 'string', description: 'With windowOffset: id of the last message the previous call scanned — copy it from `resume`. Lets a resume notice messages added or removed since, instead of silently skipping one.' },
-            format: { type: 'string', enum: ['text', 'raw'], description: 'Content rendering (default "text").' },
+            aroundId: { type: 'string', description: 'A message id, or a "msg:<id>" hit id: read the conversation around it instead of a range.' },
+            before: { type: 'number', description: `With aroundId: how many before it (default ${AROUND_DEFAULT}, at most ${AROUND_MAX}).` },
+            after: { type: 'number', description: `With aroundId: how many after it (default ${AROUND_DEFAULT}, at most ${AROUND_MAX}).` },
+            allChannels: { type: 'boolean', description: 'With aroundId: every channel, not only the message\'s own.' },
+            limit: { type: 'number', description: `Messages to return (default ${EXTRACT_DEFAULT_LIMIT}, at most ${EXTRACT_MAX_LIMIT}).` },
+            offset: { type: 'number', description: 'Matching messages to skip (default 0).' },
+            maxScan: { type: 'number', description: `With author/excludeAuthor: messages to look through (default ${EXTRACT_FILTER_DEFAULT_MAX_SCAN}, at most ${EXTRACT_FILTER_MAX_MAX_SCAN}).` },
+            windowOffset: { type: 'number', description: 'Copy from `resume`.' },
+            seqMark: { type: 'number', description: 'Copy from `resume`.' },
+            afterId: { type: 'string', description: 'Copy from `resume`.' },
+            format: { type: 'string', enum: ['text', 'raw'], description: 'Default "text".' },
           },
         },
       },
       {
         name: 'search',
         description:
-          'Search message history for a substring (default) or regex match, within an optional time ' +
-          'range/channel window. Narrows candidates via the same query as `extract` before matching, up ' +
-          'to maxScan candidates — if the narrowed window is larger than maxScan, the response reports ' +
-          'truncated:true up front rather than silently missing later matches; narrow the filter or raise ' +
-          'maxScan and retry. When the scan stops early (truncated, or `limit` matches reached) the response ' +
-          'carries a `resume` object ({from|to, skipSequences}): repeat the call with its fields to continue ' +
-          '(scannedThrough is the same instant, for reading). ' +
-          'order:"newest" scans the most recent maxScan messages of the window first — usually what you want ' +
-          'for "when did this last come up". author/excludeAuthor narrow by who wrote the message; ' +
-          'wholeWord:true stops "mission" from matching inside "uncommissioned". Each match carries an `id` ' +
-          'you can hand to extract({aroundId}) to read the conversation around it. ' +
-          'regex:true matching runs under a wall-clock deadline and is cleanly failed ' +
-          `(not silently empty) if a pattern is too slow — avoid nested-quantifier patterns like (a+)+.` +
+          'Search past messages for a substring or a regex, in a time range and/or channel. ' +
+          'At most maxScan messages are looked through: on truncated:true, or at `limit` matches, repeat the call with the ' +
+          'fields of `resume` to go on, or narrow the range. order:"newest" starts from the latest, usually ' +
+          'what "when did this last come up" needs. Hand a match\'s `id` to extract({aroundId}) to read around it. ' +
+          'A regex that takes too long fails and says so: avoid nested quantifiers like (a+)+.' +
           windowNote,
         inputSchema: {
           type: 'object' as const,
           properties: {
-            query: { type: 'string', description: 'Substring (or regex source, when regex:true) to search for.' },
-            regex: { type: 'boolean', description: 'Treat query as a regular expression (default false).' },
-            caseSensitive: { type: 'boolean', description: 'Case-sensitive match (default false).' },
-            wholeWord: { type: 'boolean', description: 'Substring mode only: match whole words, not inside longer words (default false). In regex mode use \\b yourself.' },
-            from: { type: 'string', description: 'ISO 8601 inclusive lower bound. Omit for open-ended.' },
-            to: { type: 'string', description: 'ISO 8601 inclusive upper bound. Omit for open-ended.' },
-            channelId: { type: 'string', description: 'Restrict to one channel. Accepts a channel label (e.g. "#general") or the raw internal channel id.' },
+            query: { type: 'string', description: 'The substring, or the regex with regex:true.' },
+            regex: { type: 'boolean', description: 'query is a regular expression.' },
+            caseSensitive: { type: 'boolean', description: 'Default false.' },
+            wholeWord: { type: 'boolean', description: 'Not inside longer words. With regex:true use \\b instead.' },
+            from: { type: 'string', description: 'ISO 8601, inclusive.' },
+            to: { type: 'string', description: 'ISO 8601, inclusive.' },
+            channelId: { type: 'string', description: 'Only this channel: its label (e.g. "#general") or its id.' },
             author: AUTHOR_SCHEMA,
             excludeAuthor: EXCLUDE_AUTHOR_SCHEMA,
-            order: { type: 'string', enum: ['oldest', 'newest'], description: 'Scan and return oldest-first (default) or newest-first.' },
-            limit: { type: 'number', description: `Max matches to return (default ${SEARCH_DEFAULT_LIMIT}, hard cap ${SEARCH_MAX_LIMIT}). Must be a non-negative integer.` },
-            maxScan: { type: 'number', description: `Max candidate messages to scan (default ${SEARCH_DEFAULT_MAX_SCAN}, hard cap ${SEARCH_MAX_MAX_SCAN}). Must be a whole number, 1 or more.` },
+            order: { type: 'string', enum: ['oldest', 'newest'], description: 'Default "oldest".' },
+            limit: { type: 'number', description: `Matches to return (default ${SEARCH_DEFAULT_LIMIT}, at most ${SEARCH_MAX_LIMIT}).` },
+            maxScan: { type: 'number', description: `Messages to look through (default ${SEARCH_DEFAULT_MAX_SCAN}, at most ${SEARCH_MAX_MAX_SCAN}).` },
             skipSequences: {
               type: 'array',
               items: { type: 'number' },
-              description: 'Continuation only: copy it from the previous response\'s `resume` together with its from/to. Marks the messages at exactly that instant that were already scanned.',
+              description: 'Copy from `resume`, together with its from/to.',
             },
           },
           required: ['query'],
@@ -818,45 +799,28 @@ export class HistoryModule implements Module {
       {
         name: 'overview',
         description:
-          'Browse a time range when you don\'t know exactly what you\'re looking for yet: returns existing ' +
-          'compression summaries as a table of contents, at zero new LLM cost (purely a read over summaries ' +
-          'already produced by compression). Spans not yet summarized fall back to raw message counts, ' +
-          'marked summarized:false. Omit `level` to let each span show its own coarsest available summary ' +
-          '(spans can end up at DIFFERENT levels — the response then reports maxLevelAvailable rather than ' +
-          'a single `level`, since no one number would describe a mixed result); pass an exact `level` for ' +
-          'flat, single-granularity results instead (finer detail = lower level), and the response then ' +
-          'echoes that `level` back. `channelId` (a label like "#general" or the raw internal id) narrows ' +
-          'WHICH spans are shown (only spans with at least one message from that channel) and scopes each ' +
-          'entry\'s messageCount/tokensEstimate to that channel\'s own numbers (spanMessageCount/' +
-          'spanTokensEstimate carry the whole-span totals alongside, for context) — but does NOT scope a ' +
-          'kept entry\'s summary TEXT to that channel: compression doesn\'t chunk per-channel, so a ' +
-          'summary may describe other channels\' traffic too. A wide or unbounded from/to can be expensive ' +
-          'on a cold cache — same cost class as `stats`\'s tokenStatsForRange — since gap-filling still ' +
-          'walks the underlying message range wherever nothing has been summarized yet. Response spans are ' +
-          'capped at `limit`, keeping the MOST RECENT spans and reporting truncated:true + totalSpans when ' +
-          'more exist — narrow the range or raise `limit` to see further back. `from` after `to` is rejected ' +
-          'with a clear error rather than silently returning no spans. An entry marked boundaryUncertain:true ' +
-          'had a millisecond-timestamp collision at its edge with another span (rare — two distinct messages ' +
-          'landing in the same millisecond); its messageCount is still exact but tokensEstimate may be off by ' +
-          'a small, bounded amount.' +
+          'A table of contents of a time range, for when you don\'t know yet what to look for: the summaries that ' +
+          'compression already made, and message counts where there is none (summarized:false). Without `level` each span ' +
+          'shows its coarsest summary, so levels can differ (maxLevelAvailable). channelId keeps the spans with messages ' +
+          'of that channel and counts only those (spanMessageCount and spanTokensEstimate are the whole span\'s), but a ' +
+          'summary\'s text can still tell of other channels. The latest `limit` spans are returned; truncated:true and ' +
+          'totalSpans say that there are more. A wide range can be slow where nothing is summarized. ' +
+          'boundaryUncertain:true: tokensEstimate can be slightly off.' +
           (windowed ? WINDOW_NOTE_OVERVIEW : ''),
         inputSchema: {
           type: 'object' as const,
           properties: {
-            from: { type: 'string', description: 'ISO 8601 inclusive lower bound. Omit for open-ended.' },
-            to: { type: 'string', description: 'ISO 8601 inclusive upper bound. Omit for open-ended.' },
-            channelId: { type: 'string', description: 'Only show spans with traffic from this channel. Accepts a channel label (e.g. "#general") or the raw internal channel id.' },
+            from: { type: 'string', description: 'ISO 8601, inclusive.' },
+            to: { type: 'string', description: 'ISO 8601, inclusive.' },
+            channelId: { type: 'string', description: 'Only spans with messages of this channel: its label (e.g. "#general") or its id.' },
             level: {
               type: 'number',
               description:
-                'Exact summary level to fetch, flat (no fold-reduction across levels). Omit to default to ' +
-                'each span\'s own coarsest currently-available summary (a mix of levels across the response ' +
-                'is expected and normal), reduced so a folded summary\'s now-superseded child does not also ' +
-                'appear alongside a coarser entry that already covers its span.',
+                'Only summaries of exactly this level; lower is more detailed.',
             },
             limit: {
               type: 'number',
-              description: `Max spans to return, keeping the most recent (default ${OVERVIEW_DEFAULT_LIMIT}, hard cap ${OVERVIEW_MAX_LIMIT}). Must be a non-negative integer.`,
+              description: `Spans to return (default ${OVERVIEW_DEFAULT_LIMIT}, at most ${OVERVIEW_MAX_LIMIT}).`,
             },
           },
         },
@@ -896,7 +860,7 @@ export class HistoryModule implements Module {
           query: { type: 'string', description: 'What you are looking for, in natural language. A sentence works better than keywords.' },
           limit: { type: 'number', description: `Max hits (default ${SEMANTIC_DEFAULT_LIMIT}, cap ${SEMANTIC_MAX_LIMIT}).` },
           from: { type: 'string', description: 'ISO 8601 inclusive lower bound on the message timestamp / summary span start. Omit for open-ended.' },
-          to: { type: 'string', description: 'ISO 8601 inclusive upper bound. Omit for open-ended.' },
+          to: { type: 'string', description: 'ISO 8601, inclusive.' },
           channelId: { type: 'string', description: 'Match raw messages by semantic channel tag (label like "#general" or raw id). The tag can be inferred from a send destination as written, not proof of delivery, and may not match history--search or history--extract channel filters, which use stored metadata. Summaries are excluded when this is set; combining it with kinds="summaries" or level is an error.' },
           kinds: { type: 'string', enum: ['messages', 'summaries', 'both'], description: 'What to search: raw messages, compression summaries, or both (default).' },
           level: { type: 'number', description: 'Only summaries of this exact level (implies kinds=summaries).' },
@@ -2791,14 +2755,12 @@ function mergeForeignIntoGap(
 
 /** The sentence extract's and search's descriptions gain with the window lookup (getTools). */
 const WINDOW_NOTE =
-  ' A message that isn\'t in your context carries `window`: "undone" for one an undo or a refusal rewind took ' +
-  'out of it, "not-shown" for one not in your context now, never shown to you or returned by an undo or rollback ' +
-  'to be shown again; another agent\'s own turns and notes that aren\'t in your context are left out unless you ' +
-  'observe that agent, and how many were is `leftOut`.';
+  ' A message that isn\'t in your context carries `window`: "undone" (an undo or a refusal took it out) or ' +
+  '"not-shown". Another agent\'s own turns that aren\'t in your context are left out unless you observe that ' +
+  'agent; `leftOut` counts them.';
 
 /** extract's addition to it: without an author filter its offset counts the rows left out, as its page's place in the window does; with one, only the rows the filter keeps. */
-const EXTRACT_OFFSET_NOTE = ' Without an author filter, `offset` counts the messages left out too: to page on, advance it by returned + leftOut. ' +
-  'With one, it counts only the messages the filter keeps: page on by `resume`.';
+const EXTRACT_OFFSET_NOTE = ' The next page is offset + returned + leftOut; with an author filter, use `resume`.';
 
 /** semantic_search's form of it. */
 const WINDOW_NOTE_SEMANTIC =
@@ -2811,9 +2773,8 @@ const WINDOW_NOTE_SEMANTIC =
 
 /** overview's form of it: its entries are spans, and only a summary's text is the bound agent's. */
 const WINDOW_NOTE_OVERVIEW =
-  ' The summaries fold one agent\'s context, the one this history is bound to: when that isn\'t yours and you don\'t ' +
-  'observe that agent, a summarized span comes back with its time, level and counts but not its text ' +
-  '(content:null, contentLeftOut:true), and summariesLeftOut says how many did.';
+  ' The summaries fold one agent\'s context, the one this history is bound to: another agent that doesn\'t observe ' +
+  'it gets their time, level and counts without the text (contentLeftOut:true; summariesLeftOut counts them).';
 
 /**
  * Where a row an entry returns stands with the caller's window (#291), when
