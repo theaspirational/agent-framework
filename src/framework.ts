@@ -5888,6 +5888,8 @@ export class AgentFramework {
    *  framework started with zero configured servers. */
   private mcplInferenceRoutingConfig: import('./mcpl/types.js').InferenceRoutingPolicy | null = null;
   private mcplUnpromptedChannel: string | null = null;
+  /** FrameworkConfig.speechSurfaces. */
+  private speechSurfaces: ReadonlySet<string> = new Set();
   /** The awareness ledger; null for a framework with neither storePath nor
    *  discordAwarenessOutboxPath, which refuses a marks choice. */
   private readonly discordAwarenessOutbox: DiscordAwarenessOutbox | null;
@@ -6644,6 +6646,7 @@ export class AgentFramework {
     // that started with zero configured servers).
     framework.mcplInferenceRoutingConfig = config.inferenceRouting ?? null;
     framework.mcplUnpromptedChannel = config.unpromptedChannel ?? null;
+    framework.speechSurfaces = new Set(config.speechSurfaces ?? []);
 
     // Client-side programmatic tool calling (code_execution). Made only when
     // enabled — everything downstream gates on the field. create() checked
@@ -23126,6 +23129,26 @@ export class AgentFramework {
   }
 
   /**
+   * Whether `agentName`'s latest input came from a surface the host shows its
+   * plain speech on (FrameworkConfig.speechSurfaces). The agent's own rows
+   * and the framework's notices aren't input; any other row is, so a timer's
+   * or a module's message after the console's answers no.
+   */
+  private answersSpeechSurface(agentName: string): boolean {
+    if (this.speechSurfaces.size === 0) return false;
+    const agent = this.agents.get(agentName);
+    if (!agent) return false;
+    const newest = agent.getContextManager().queryMessages({ limit: AgentFramework.NEWEST_SCAN_ROWS, reverse: true }).messages;
+    const input = newest.find((m) => {
+      const metadata = m.metadata as { system?: unknown; kind?: unknown; ownRowOf?: unknown } | undefined;
+      return m.participant !== agentName && metadata?.ownRowOf !== agentName && metadata?.system !== true
+        && metadata?.kind !== CLOCK_ROW_KIND && !storedInjectionMarkOf(m.metadata) && this.agentSees(agent, m.metadata);
+    });
+    const source = readInboundSource(input?.metadata);
+    return source?.kind === 'surface' && this.speechSurfaces.has(source.surface);
+  }
+
+  /**
    * Source envelope for conversational input from a non-channel surface: a
    * module's messages in response to an `external-message` (console, TUI) or
    * `api:message` event. An event whose metadata names a channel is not a
@@ -26227,6 +26250,8 @@ export class AgentFramework {
           system: true,
           kind: 'delivery-receipt',
           ...(drafts.length > 0 ? { draftOwner: agent.name, draftIds: drafts.map((d) => d.id) } : {}),
+          // A receipt with neither draft ids nor this says every word went where it was meant to: a host can tell by the stamp.
+          ...(notHeld ? { notHeld: notHeld.count } : {}),
         } as MessageMetadata,
       );
       this.emitTrace({ type: 'message:added', messageId: mid, source: 'delivery-receipt' });
@@ -39237,6 +39262,8 @@ export class AgentFramework {
               this.passNoticeToPrimary(conversationId, metadata);
               return;
             }
+            // The host showed the words where they were asked for.
+            if (channelId === null && !byDesign && this.answersSpeechSurface(conversationId)) return;
             // No-locus failures (headless / WebUI turns with no home or
             // trigger channel) are not Discord failures: "[discord-send-
             // failed] could not be delivered to the channel" sent the agent

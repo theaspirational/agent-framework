@@ -2176,6 +2176,7 @@ describe('explicit prose routing', () => {
       const receipt = context(framework).texts.find((t) => t.startsWith('[delivered]'))!;
       assert.ok(receipt.includes('2 plain-speech segment(s) suppressed and NOT held as drafts (the journal refused the write) — ' +
         'the words remain only in your history'), receipt);
+      assert.equal((noticeOf(framework, '[delivered]') as { notHeld?: number } | undefined)?.notHeld, 2, 'its stamp says so too');
     } finally {
       await framework.stop();
     }
