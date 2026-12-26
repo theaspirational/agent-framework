@@ -108,6 +108,5 @@ export function shellReadAdvice(path: string, cap: number, from: number, to: num
   const part = Math.min(to - from, Math.max(1, Math.floor(cap * 2 / 3)));
   const quoted = `'${path.replaceAll("'", `'\\''`)}'`;
   return `Read them in your shell: tail -c +${from + 1} ${quoted} | head -c ${part}`
-    + (part < to - from ? ` gives the first ${part} bytes; add ${part} to the number after + for each next part, until it passes ${to}.` : '.')
-    + ' Or search the file with grep.';
+    + (part < to - from ? ` gives the first ${part} bytes; add ${part} to the number after + for each next part, until it passes ${to}.` : '.');
 }
