@@ -1,0 +1,18 @@
+{
+  "policies": [
+    {
+      "name": "ambient",
+      "match": {
+        "scope": [
+          "mcpl:push-event"
+        ]
+      },
+      "behavior": {
+        "judge": {
+          "debounceMs": 100,
+          "instructions": "Wake me for questions."
+        }
+      }
+    }
+  ]
+}

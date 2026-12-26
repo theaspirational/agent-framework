@@ -1,0 +1,1 @@
+export default (e) => e.channelId === 'vip' ? 'always' : (e.tags.includes('chat:ambient') ? { debounce: 1000 } : null);

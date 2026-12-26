@@ -1,0 +1,1 @@
+{"policies":[{"name":"batch","match":{"scope":["mcpl:channel-incoming"]},"behavior":{"debounce":50}}],"default":"skip"}

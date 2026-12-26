@@ -2414,7 +2414,7 @@ export class Agent {
         ...(thinking !== undefined && { thinking }),
       },
       promptCaching: this.promptCaching,
-      cacheTtl: this.cacheTtl,
+      ...(this.cacheTtl !== '30m' && { cacheTtl: this.cacheTtl }),
       ...(this.floatingCacheMarker !== undefined && { floatingCacheMarker: this.floatingCacheMarker }),
       ...(this.prefillUserMessage && { prefillUserMessage: this.prefillUserMessage }),
       ...(this.providerParams && { providerParams: this.providerParams }),

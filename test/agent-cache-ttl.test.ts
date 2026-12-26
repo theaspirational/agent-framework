@@ -39,6 +39,14 @@ describe('Agent cacheTtl forwarding', () => {
     const request = await agent.buildActivationRequest([]);
     assert.equal(request.cacheTtl, '5m');
   });
+
+  it('names 30m on the agent and sends no lifetime for it', async () => {
+    const agent = createAgent({ cacheTtl: '30m' });
+    const request = await agent.buildActivationRequest([]);
+    assert.equal(agent.cacheTtl, '30m');
+    assert.equal(request.promptCaching, true);
+    assert.equal('cacheTtl' in request, false);
+  });
 });
 
 describe('Agent provider parameter forwarding', () => {

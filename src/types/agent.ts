@@ -124,8 +124,11 @@ export interface AgentConfig {
    * in practice cache writes can dominate spend for slow-cadence agents.
    * Set '5m' explicitly for high-frequency loops with sub-5-minute cadence,
    * where the cheaper write premium wins.
+   *
+   * '30m' is the lifetime OpenAI's API gives a cached prefix by itself. It is
+   * only named here: no request carries it.
    */
-  cacheTtl?: '5m' | '1h';
+  cacheTtl?: '5m' | '30m' | '1h';
 
   /**
    * Whether to emit prompt-cache markers (cache_control) on requests.
