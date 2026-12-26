@@ -16728,6 +16728,36 @@ export class AgentFramework {
     return { ok: true, agentName: name, agentStatus, ...(this.quiesced ? { quiesced: true } : {}) };
   }
 
+  /**
+   * Queue again the wake a stored message of `agentName`'s had: a wake is in memory only, so the process that ends with a
+   * turn still waiting leaves the message stored and nobody to answer it. The turn has the message's own channel as its
+   * trigger channel, so plain speech goes where the first wake's would have; console and API input has none, as at its
+   * arrival. Nothing is stored or shown to the agent.
+   *
+   * Which messages are owed a turn is the caller's to say. The wake starts none once the row is read and answered
+   * (`readsRow`). False, with nothing queued: no such agent or row, a row that is no inbound message (it has no source
+   * envelope), one whose arrival woke nobody (`metadata.triggered`), or one that a queued wake reads already.
+   */
+  wakeForStoredMessage(agentName: string, messageId: MessageId): boolean {
+    const row = this.agents.get(agentName)?.getContextManager().getMessage(messageId);
+    const metadata = row?.metadata as { triggered?: unknown; tags?: unknown; firstView?: unknown } | undefined;
+    const source = readInboundSource(metadata);
+    if (!metadata || !source || metadata.triggered === false ||
+        this.pendingRequests.some((r) => r.agentName === agentName && r.readsRow === messageId)) return false;
+    const channel = source.kind === 'channel' ? source : undefined;
+    const tags = Array.isArray(metadata.tags) ? metadata.tags.filter((tag): tag is string => typeof tag === 'string') : undefined;
+    const firstView = metadata.firstView === true;
+    this.pendingRequests.push({
+      agentName, reason: 'stored-message', source: source.kind === 'surface' ? source.surface : source.serverId, timestamp: Date.now(), readsRow: messageId,
+      ...(channel ? {
+        channelId: channel.channelId, channelServerId: channel.serverId, addressed: claimsAddressed(tags),
+        ...ambientMark(tags), ...systemNoticeMark(tags), ...markerMark(tags, firstView),
+        ...this.answersOn({ messageId: channel.messageId, tags, firstView }, channel),
+      } : {}),
+    });
+    return true;
+  }
+
   private hostCommandHandler: HostCommandHandler | null = null;
 
   /** Register (or clear) the host control-plane handler. Only servers configured
