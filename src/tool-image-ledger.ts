@@ -476,7 +476,8 @@ export function storedCutText(cut: StoredCut, notice: string): string {
 /** The most a stored copy's truncation notice takes (spillOrTruncate,
  *  framework.ts): the spill notice names its file twice, once in its paging
  *  advice, and fits this on a path from a mount name of up to seventy
- *  characters, with nine-digit offsets. */
+ *  characters, with nine-digit offsets. That of a plain file (toolResultFiles)
+ *  names it once, and fits this on a path of up to four hundred. */
 export const TOOL_RESULT_NOTICE_ROOM = 720;
 
 /**

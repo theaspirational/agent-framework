@@ -498,6 +498,18 @@ export interface FrameworkConfig {
   toolResultInlineMaxChars?: number;
 
   /**
+   * A folder of the host's own for the whole text of a tool result over the
+   * inline cap, where no workspace mount takes it: the notice in the cut
+   * result then names the file and the shell command that reads the elided
+   * part. Set it only where the agents have a shell that runs as this
+   * account, since nothing else of theirs reads the file. The folder and its
+   * files are the account's alone and ignored by Git; past `maxTotalBytes`
+   * (200 MB by default) the oldest files are removed. Without it, or when the
+   * write fails, the notice says that the middle was not kept.
+   */
+  toolResultFiles?: { directory: string; maxTotalBytes?: number };
+
+  /**
    * MCPL RFC-008 operator class overrides: RFC-007 §6.2 patterns over the
    * model-facing tool name → classes. Highest-precedence source of a tool's
    * effective class (first matching pattern wins); replaces, never merges

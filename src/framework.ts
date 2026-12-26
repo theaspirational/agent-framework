@@ -178,6 +178,7 @@ import { SILENCING_SENDS, bareToolName, isSpeechTool } from './send-tools.js';
 import { boundedErrorMessage, errorMessage } from './error-message.js';
 import { ProviderWaits, EVERY_MODEL, isReleaseModel, withoutControls, type ProviderWait } from './provider-waits.js';
 import type { WorkspaceModule } from './modules/workspace/index.js';
+import { ToolResultFiles, shellReadAdvice } from './tool-result-files.js';
 import { Refusal, errnoCode, errnoWayOn, systemWords } from './modules/workspace/answers.js';
 import { TOOL_RESULT_GUARD_AUDIT_STATE, type ToolResultGuard, type WithheldSpill } from './tool-result-guard.js';
 import { AssembledRequestRefusedError, ON_ASSEMBLED_ADMISSION_REFUSAL } from './assembled-admission.js';
@@ -729,6 +730,8 @@ function extractChannelIdFromToolResult(
 interface StoredToolResult {
   text: string;
   filePath: string | null;
+  /** What a notice calls that file (spillFileWords). */
+  fileWords: string | null;
   live: LiveBlocks | null;
 }
 
@@ -1252,7 +1255,10 @@ function messageAt(cm: ContextManager, position: number): StoredMessage {
 
 /** A tool result's spill file as writeToolResultFile left it: its path, with
  *  an error if the write failed, or null with no writable workspace. */
-type SpillWrite = { path: string; error?: string; branchLeft?: true } | null;
+type SpillWrite = { path: string; error?: string; branchLeft?: true; /** In the host's folder (toolResultFiles), not the workspace. */ plain?: true } | null;
+
+/** What a notice calls the file. */
+const spillFileWords = (written: { path: string; plain?: true }): string => `${written.plain ? 'file' : 'workspace file'} ${written.path}`;
 
 /** A released agent's window as its pass to the primary reads it
  *  (AgentFramework.releasedWindow). */
@@ -5810,6 +5816,8 @@ export class AgentFramework {
   /** Durable residence-configured inline cap from
    *  FrameworkConfig.toolResultInlineMaxChars; null → house default. */
   private toolResultInlineMaxCharsConfig: number | null = null;
+  /** Where a cut result's whole text goes when no workspace mount takes it (FrameworkConfig.toolResultFiles). */
+  private toolResultFiles: ToolResultFiles | null = null;
 
   private mcplTools: import('./types/index.js').ToolDefinition[] = [];
   /** Namespaced tool name → stateful feature-set attribution from tools/list. */
@@ -6664,6 +6672,7 @@ export class AgentFramework {
       }
       framework.toolResultInlineMaxCharsConfig = Math.floor(cap);
     }
+    if (config.toolResultFiles !== undefined) framework.toolResultFiles = new ToolResultFiles(config.toolResultFiles);
 
     // Restore resident-set inline caps (agent_settings) — durable like the
     // core runtime settings, same framework/state slot (antra + Sol, 08-06).
@@ -34752,8 +34761,9 @@ export class AgentFramework {
    * file (readable with the agent's own tools — deterministic name, kept
    * until the workspace owner deletes it) and replaced by its head and tail,
    * with a notice between them naming the elided chars and the file. Falls
-   * back to EXPLICIT plain truncation when there is no read-write mount
-   * without an include. Cap resolution lives in
+   * back to a plain file of the host's folder, read with the agent's shell
+   * (FrameworkConfig.toolResultFiles), when there is no read-write mount
+   * without an include, and to EXPLICIT plain truncation without that too. Cap resolution lives in
    * resolveToolResultInlineCap; callers pass the resolved cap.
    */
   /**
@@ -34802,7 +34812,7 @@ export class AgentFramework {
         : stored;
       // The live copy is built from the blocks the stored text was made
       // from, never classified again (StoredToolResult.live).
-      spilled.set(tc.id, { text: kept.text, filePath: kept.filePath, live });
+      spilled.set(tc.id, { text: kept.text, filePath: kept.filePath, fileWords: kept.filePath && kept.written ? spillFileWords(kept.written) : null, live });
     }
     const blocks: ContentBlock[] = toolResults.map(tc => ({
       type: 'tool_result' as const,
@@ -34998,6 +35008,25 @@ export class AgentFramework {
     return { path, error: failure };
   }
 
+  /**
+   * The same into the host's own folder (FrameworkConfig.toolResultFiles),
+   * for a cut result that no workspace mount takes; null without one. A
+   * withheld original never goes there: the guard's audit record holds it.
+   */
+  private async writePlainToolResultFile(label: string, content: string): Promise<SpillWrite> {
+    if (!this.toolResultFiles) return null;
+    const path = this.toolResultFiles.path(label, content);
+    try {
+      await this.toolResultFiles.write(label, content);
+      return { path, plain: true };
+    } catch (err) {
+      const error = safeSlice(err instanceof Error ? err.message : String(err), 0, 200);
+      this.emitTrace({ type: 'tool:spill_failed', label, path, contentLength: content.length, error });
+      console.error(`[spill] writing ${path} (${content.length} chars) failed: ${error}`);
+      return { path, error, plain: true };
+    }
+  }
+
   /** How to read a tool result's file back a page at a time, with each page
    *  sized to come back within `cap`, from `from` until `to`, and, where
    *  `canRaise`, that raising the inline cap would show more: where a cap at
@@ -35054,7 +35083,7 @@ export class AgentFramework {
       share ? this.spillNoticeLength(label, content, shown, bound, readCap) : undefined);
     if (cut.head === content) return { text: content, filePath: null };
 
-    if (written === undefined) written = await this.writeToolResultFile(label, content);
+    if (written === undefined) written = await this.writeToolResultFile(label, content) ?? await this.writePlainToolResultFile(label, content);
     const notice = this.spillNotice({ head: cut.head.length, tail: cut.tail.length }, content, shown, bound, readCap, written);
     // The notice was measured as a written file's reads. A write that failed
     // keeps nothing, and its notice, naming the failure, can be longer: under
@@ -35077,6 +35106,10 @@ export class AgentFramework {
     readCap: number, written: SpillWrite): string {
     const to = content.length - kept.tail;
     const elided = `${NOTICE_TAG.truncated} — ${elidedChars(kept.head, to, content.length)}`;
+    if (written && written.error === undefined && written.plain) {
+      const bytes = (end: number): number => Buffer.byteLength(content.slice(0, end));
+      return `\n\n[${elided}; full content in a file. ${shellReadAdvice(written.path, readCap, bytes(kept.head), bytes(to))}]`;
+    }
     if (written && written.error === undefined) {
       const atBound = bound === undefined ? undefined : cutStoredToolResultToFit(content, bound, shown, bound);
       const canRaise = atBound === undefined || atBound.head.length + atBound.tail.length > kept.head + kept.tail;
@@ -35087,7 +35120,7 @@ export class AgentFramework {
       // A workspace was there and the write FAILED — say that, loudly and
       // distinctly. Telling the agent "no writable workspace" would teach
       // them their residence lacks a capability it actually has.
-      return `\n\n[${elided}; spill to workspace file ${written.path} FAILED (${written.error}); the middle was not retained]`;
+      return `\n\n[${elided}; spill to ${spillFileWords(written)} FAILED (${written.error}); the middle was not retained]`;
     }
     return `\n\n[${elided}; ${this.noFileMountText()}, the middle was not retained]`;
   }
@@ -35104,7 +35137,9 @@ export class AgentFramework {
   private spillNoticeLength(label: string, content: string, shown: ShownRanges | null, bound: number | undefined,
     readCap: number): number {
     const place = this.toolResultFilePlace(label);
-    return this.spillNotice({ head: 0, tail: 0 }, content, shown, bound, readCap, place ? { path: place.path } : null).length;
+    const written: SpillWrite = place ? { path: place.path }
+      : this.toolResultFiles ? { path: this.toolResultFiles.path(label, content), plain: true } : null;
+    return this.spillNotice({ head: 0, tail: 0 }, content, shown, bound, readCap, written).length;
   }
 
   /**
@@ -35540,7 +35575,7 @@ export class AgentFramework {
     if (precomputed !== undefined) {
       return {
         toolUseId: callId,
-        content: precomputed.live ? this.nativeContent(precomputed.live, maxChars, precomputed.filePath) : precomputed.text,
+        content: precomputed.live ? this.nativeContent(precomputed.live, maxChars, precomputed.fileWords) : precomputed.text,
         isError: false,
       };
     }
@@ -35579,9 +35614,9 @@ export class AgentFramework {
   private nativeContent(
     live: LiveBlocks,
     maxChars: number | undefined,
-    /** Spill file written by the history path — referenced from truncation
-     *  notices so an image-adjacent giant text block stays recoverable. */
-    spillPath: string | null,
+    /** Spill file written by the history path (spillFileWords) — referenced from
+     *  truncation notices so an image-adjacent giant text block stays recoverable. */
+    spillFile: string | null,
   ): ToolResultContentBlock[] {
     const length = live.spans.at(-1)?.end ?? 0;
     return live.blocks.map((block, i): ToolResultContentBlock => {
@@ -35593,7 +35628,7 @@ export class AgentFramework {
         const { headEnd, tailStart } = toolResultHeadTail(text, maxChars);
         const start = live.spans[i]!.start;
         text = `${text.slice(0, headEnd)}\n\n[${NOTICE_TAG.truncated} — ${elidedChars(start + headEnd, start + tailStart, length)}`
-          + (spillPath ? `; full serialized result: workspace file ${spillPath}` : '')
+          + (spillFile ? `; full serialized result: ${spillFile}` : '')
           + ']'
           + (tailStart < text.length ? `\n${text.slice(tailStart)}` : '');
       }
