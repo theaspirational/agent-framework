@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
-import { chmod, lstat, mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 
 /** What a file of this folder is called: its label, then the start of its text's SHA-256. */
 const OWN = /-[0-9a-f]{12}\.txt$/;
+/** One that is still being written, or that a host which ended was writing. */
+const PARTIAL = /-[0-9a-f]{12}\.txt\.partial$/;
+const IGNORE_ALL = '*\n';
 const MB = 1024 * 1024;
 
 /** The most the files of the folder take together, unless the host says otherwise. */
@@ -53,10 +56,13 @@ export class ToolResultFiles {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     // One that was there may be open to others.
     await chmod(this.directory, 0o700);
-    await writeFile(join(this.directory, '.gitignore'), '*\n', { mode: 0o600, flag: 'wx' }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'EEXIST') throw error;
-    });
-    this.total ??= (await this.files()).reduce((sum, file) => sum + file.size, 0);
+    // Before any result, and mended where an earlier write of it was cut.
+    const ignore = join(this.directory, '.gitignore');
+    if (await readFile(ignore, 'utf8').catch(() => '') !== IGNORE_ALL) await writeFile(ignore, IGNORE_ALL, { mode: 0o600 });
+    if (this.total === undefined) {
+      await this.removePartials();
+      this.total = (await this.files()).reduce((sum, file) => sum + file.size, 0);
+    }
     const before = await lstat(path).then((stat) => stat.size, () => 0);
     const partial = `${path}.partial`;
     try {
@@ -70,6 +76,13 @@ export class ToolResultFiles {
     this.total += Buffer.byteLength(content) - before;
     if (this.total > this.maxTotalBytes) await this.removeOldest(path);
     return path;
+  }
+
+  /** Writes go one at a time, so before the first one of this host each is left from one that ended. */
+  private async removePartials(): Promise<void> {
+    for (const name of await readdir(this.directory)) {
+      if (PARTIAL.test(name)) await rm(join(this.directory, name), { force: true });
+    }
   }
 
   /** The text is written by now, so a removal that fails is said in the log, and tried again after the next one. */
