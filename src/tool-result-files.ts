@@ -78,10 +78,13 @@ export class ToolResultFiles {
     return path;
   }
 
-  /** Writes go one at a time, so before the first one of this host each is left from one that ended. */
+  /** What a host that ended was writing. Another host over the same folder may be writing one now, so none of the last hour. */
   private async removePartials(): Promise<void> {
     for (const name of await readdir(this.directory)) {
-      if (PARTIAL.test(name)) await rm(join(this.directory, name), { force: true });
+      if (!PARTIAL.test(name)) continue;
+      const path = join(this.directory, name);
+      const stat = await lstat(path).catch(() => null);
+      if (stat?.isFile() && Date.now() - stat.mtimeMs > 3_600_000) await rm(path, { force: true }).catch(() => {});
     }
   }
 

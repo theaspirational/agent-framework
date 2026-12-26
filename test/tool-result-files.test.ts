@@ -151,9 +151,12 @@ describe('tool results as plain files (FrameworkConfig.toolResultFiles)', () => 
     assert.equal(mode(root), '700', 'a folder that was open is closed');
     // What a host that was killed left half written, and a .gitignore cut before its line.
     writeFileSync(join(root, 'k-0123456789ab.txt.partial'), half);
+    utimesSync(join(root, 'k-0123456789ab.txt.partial'), 1, 1);
+    // Of another host that is writing now.
+    writeFileSync(join(root, 'l-0123456789ab.txt.partial'), half);
     writeFileSync(join(root, '.gitignore'), '');
     await new ToolResultFiles(options).write('b', half + 'b');
-    assert.equal(existsSync(join(root, 'k-0123456789ab.txt.partial')), false);
+    assert.deepEqual(['k', 'l'].map((name) => existsSync(join(root, `${name}-0123456789ab.txt.partial`))), [false, true]);
     assert.equal(readFileSync(join(root, '.gitignore'), 'utf8'), '*\n');
     // One over the total alone is kept until the next.
     const c = await second.write('c', half.repeat(2));
