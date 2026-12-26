@@ -6739,7 +6739,8 @@ export class AgentFramework {
     const unpassed = await framework.passOnInterruptedNotices(interruptedAgents);
     framework.reconcileAgentRegistry(interruptedAgents, unpassed);
 
-    if (config.mcplServers && config.mcplServers.length > 0) {
+    const mcplServers = config.mcplServers ?? [];
+    if (mcplServers.length > 0 || config.channelTools === true) {
       // Check every server's config before any is brought up: its boolean
       // settings, and its tool prefix, which mustn't collide with a module
       // name or another server's prefix.
@@ -6749,7 +6750,7 @@ export class AgentFramework {
       // prefix may.
       moduleNames.add(TOOLSETS_MODULE);
       const prefixesSeen = new Map<string, string>(); // prefix → serverId
-      for (const serverConfig of config.mcplServers) {
+      for (const serverConfig of mcplServers) {
         assertServerConfigBooleans(serverConfig);
         const prefix = serverConfig.toolPrefix ?? `mcpl--${serverConfig.id}`;
         if (moduleNames.has(prefix)) {
@@ -6770,21 +6771,21 @@ export class AgentFramework {
         prefixesSeen.set(prefix, serverConfig.id);
       }
 
-      framework.reserveToolsetsName(config.modules, config.mcplServers);
+      framework.reserveToolsetsName(config.modules, mcplServers);
       if (framework.toolsetsNameHeldAtStart === null) await framework.ensureToolsetsModule();
       // A server kept as a closed tab (by its configured presentation, or as
       // an agent last left it) isn't connected until an agent opens it.
-      let closed = framework.hostPresentation.startClosed(config.mcplServers);
+      let closed = framework.hostPresentation.startClosed(mcplServers);
       if (framework.toolsetsNameHeldAtStart !== null && closed.size > 0) {
         // No agent could open a closed tab: the meta-tools aren't the framework's.
         console.error(`[toolsets] ${[...closed].join(', ')} ${closed.size === 1 ? 'is' : 'are'} connected at startup though kept as a closed tab: ` +
           `the name "${TOOLSETS_MODULE}" is ${framework.toolsetsNameHeldAtStart}, so no agent could open ${closed.size === 1 ? 'it' : 'them'}`);
         closed = new Set();
       }
-      for (const serverConfig of config.mcplServers) {
+      for (const serverConfig of mcplServers) {
         if (closed.has(serverConfig.id)) framework.closedTabConfigs().set(serverConfig.id, serverConfig);
       }
-      await framework.initializeMcpl(config.mcplServers.filter((c) => !closed.has(c.id)), config.inferenceRouting);
+      await framework.initializeMcpl(mcplServers.filter((c) => !closed.has(c.id)), config.inferenceRouting);
     } else if (!config.modules.some((m) => m.name === TOOLSETS_MODULE)) {
       // The meta-tools are every agent's: the built-in toolset needs them,
       // MCPL or none.

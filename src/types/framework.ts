@@ -457,8 +457,17 @@ export interface FrameworkConfig {
   /** Process logging configuration (default: disabled) */
   processLogging?: ProcessLoggingConfig;
 
-  /** MCPL server configurations. If omitted or empty, no MCPL subsystems are created. */
+  /** MCPL server configurations. If omitted or empty, no MCPL subsystems are created, unless `channelTools` says so. */
   mcplServers?: McplServerConfig[];
+
+  /**
+   * With `true`, the MCPL subsystems are created also with no server in
+   * `mcplServers`, and with them the tools that come with channels: the
+   * `channel_*` tools, `think`, `journal`, `skip_reply` and `drafts`. For a
+   * host that answers its servers' tools itself, so that the agent keeps the
+   * tools it had beside them (default: false).
+   */
+  channelTools?: boolean;
 
   /**
    * Client-side programmatic tool calling (`code_execution` tool). Omitted or
