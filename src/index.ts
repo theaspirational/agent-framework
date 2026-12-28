@@ -147,6 +147,8 @@ export {
   serverConfigWarnings,
   checkServerConfig,
 } from './mcpl/index.js';
+// When two servers' tool prefixes can give one tool name: a host that leaves one of them out asks this first.
+export { prefixesMeet } from './mcpl/prefix-rule.js';
 export type { McpProtocolFamily, McpServerInfo, McpTransportKind, ServerBinding } from './mcpl/index.js';
 export type { McplHostCapabilities, McplConnectionCloseInfo, McplNoGrantEnd, McplNoGrantRefusal } from './mcpl/index.js';
 
