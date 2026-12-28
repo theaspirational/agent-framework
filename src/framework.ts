@@ -7057,6 +7057,11 @@ export class AgentFramework {
     return operation;
   }
 
+  /** Whether a stop() of this framework has begun: a server that goes away from then on hasn't failed. */
+  get stopping(): boolean {
+    return this.stopHasBegun();
+  }
+
   /** Whether stop() has begun: an attempt in flight (stopPromise is set before
    * its body runs, which emits traces before the queue closes) or a closed
    * queue (after a failed or completed stop()). The admission rule for every
