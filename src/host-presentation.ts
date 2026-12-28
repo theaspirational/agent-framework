@@ -347,6 +347,16 @@ export class HostPresentation {
       ?? (server ? inTabs.find((t) => t.name.endsWith(`--${tool}`) && this.deps.serverOf(t.name) === server) : undefined);
   }
 
+  /** A tool in the agent's own list, of a server shown in full, named as listedTool takes one. */
+  private fullServerTool(agentName: string, tool: string, server?: string): ToolDefinition | undefined {
+    const hidden = this.deps.hidden(agentName);
+    const mine = this.deps.available(agentName).filter((t) => {
+      const home = this.deps.serverOf(t.name);
+      return home !== null && (!server || home === server) && this.presentation(agentName, home) === 'full' && !hidden.has(t.name);
+    });
+    return mine.find((t) => t.name === tool) ?? (server ? mine.find((t) => t.name.endsWith(`--${tool}`)) : undefined);
+  }
+
   private homeOf(agentName: string, name: string): string {
     const server = this.deps.serverOf(name);
     if (server) return `in ${this.tabLabel(server)} (${this.isOpen(agentName, tabKey(server)) ? 'open' : 'closed'})`;
@@ -534,10 +544,13 @@ export class HostPresentation {
     if (!tool) return null;
     const server = typeof args.server === 'string' && args.server.trim() ? args.server.trim() : undefined;
     const listed = this.listedTool(agentName, tool, server);
+    // A server shown in full has no tab to open: its tool is called as asked. The tool list that a turn's requests carry is
+    // set when the turn begins, so this is how a server connected since is called before the next one.
+    const full = listed ? undefined : this.fullServerTool(agentName, tool, server);
     // A host toolset's tool the agent may not call isn't listed to it; its
     // call still goes on, by name, for dispatch to refuse as it would a
     // direct call, rather than reading as no such tool.
-    const def: { name: string; inputSchema?: unknown } | undefined = listed
+    const def: { name: string; inputSchema?: unknown } | undefined = listed ?? full
       ?? (!server && this.deps.serverOf(tool) === null && this.deps.placedInBuiltin(tool) ? { name: tool } : undefined);
     if (!def) {
       if (server && this.isClosedTab(server)) return { kind: 'refused', error: `${server} is a closed tab, disconnected: ${META_TOOL_NAMES.open} {server:"${server}"} connects it. Nothing was sent.` };
@@ -546,7 +559,7 @@ export class HostPresentation {
     if (args.args !== undefined && !isObj(args.args)) return { kind: 'refused', error: 'args must be an object of the tool\'s arguments; nothing was sent' };
     const home = this.deps.serverOf(def.name);
     const key = home ? tabKey(home) : BUILTIN_TOOLSET;
-    if (!this.isOpen(agentName, key)) {
+    if (!full && !this.isOpen(agentName, key)) {
       const opener = home ? `${META_TOOL_NAMES.open} {server:"${home}"}` : `${META_TOOL_NAMES.open} {toolset:"${BUILTIN_TOOLSET}"}`;
       return { kind: 'refused', error: `${def.name} is in ${home ? this.tabLabel(home) : this.builtinLabel}, which isn't open: ${opener} opens it. Nothing was sent.` };
     }

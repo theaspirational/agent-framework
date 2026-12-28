@@ -149,6 +149,8 @@ export {
 } from './mcpl/index.js';
 // When two servers' tool prefixes can give one tool name: a host that leaves one of them out asks this first.
 export { prefixesMeet } from './mcpl/prefix-rule.js';
+// A tool as the toolsets' announcements list it, one line and its parameters.
+export { toolLine } from './mcpl/tool-signature.js';
 export type { McpProtocolFamily, McpServerInfo, McpTransportKind, ServerBinding } from './mcpl/index.js';
 export type { McplHostCapabilities, McplConnectionCloseInfo, McplNoGrantEnd, McplNoGrantRefusal } from './mcpl/index.js';
 

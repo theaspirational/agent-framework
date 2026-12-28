@@ -556,6 +556,23 @@ describe('server tabs', () => {
     } finally { await configured.stop(); await server.close(); }
   });
 
+  it('calls a tool of a full server through act: a turn\'s tool list doesn\'t have a server that was connected since it began', async () => {
+    const { server, calls } = await pingServer();
+    const h = await makeFramework();
+    try {
+      await h.framework.start();
+      await h.framework.connectMcplServer({ id: 'srv', url: server.url, toolPrefix: 'srv' });
+      for (const args of [{ tool: 'srv--ping' }, { server: 'srv', tool: 'ping', args: {} }]) {
+        const acted = await call(h.framework, 'toolsets--act', args);
+        assert.ok(acted.success, acted.error);
+      }
+      assert.equal(calls.length, 2);
+      const unknown = await call(h.framework, 'toolsets--act', { tool: 'srv--pong', args: {} });
+      assert.ok(unknown.isError);
+      assert.equal(calls.length, 2, 'nothing was sent for a tool the server has not');
+    } finally { await h.stop(); await server.close(); }
+  });
+
   it('starts a server configured as a tab connected, out of the tool list', async () => {
     const { server } = await pingServer();
     const h = await makeFramework({ servers: [{ id: 'srv', url: server.url, toolPrefix: 'srv', presentation: 'tab' }] });
