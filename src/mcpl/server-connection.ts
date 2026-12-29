@@ -1237,8 +1237,8 @@ export class McplServerConnection extends EventEmitter {
   /** Events routed from a server's transport that speak for its process, not
    *  the world: dropped at a transport boundary while held. */
   private static get PROCESS_EVENTS(): ReadonlySet<string> {
-    return new Set(Object.values(McplServerConnection.METHOD_TO_EVENT)
-      .filter((event) => !McplServerConnection.WORLD_EVENTS.has(event)));
+    return new Set([...Object.values(McplServerConnection.METHOD_TO_EVENT)
+      .filter((event) => !McplServerConnection.WORLD_EVENTS.has(event)), 'server-request']);
   }
 
   /** Event-name form of METHOD_TO_REQUIRED_CAPABILITY, for admission-time
