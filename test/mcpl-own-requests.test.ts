@@ -71,3 +71,14 @@ test('a method of the host\'s cannot be taken over by its name, and a notificati
   assert.equal(asked, 0);
   assert.deepEqual(replies().map(({ id, error }) => [id, error?.code !== undefined]), [[1, true], [2, false]]);
 });
+
+test('a request held before ready() goes with the transport that carried it', (t) => {
+  const { connection, send, replies } = wire(t);
+  let asked = 0;
+  connection.answerRequests(['store/ready']);
+  connection.on('server-request', (_request: unknown, responder: Responder) => { asked++; responder.respond({}); });
+  send({ id: 1, method: 'store/ready' });
+  (connection as any).resetPolicyForTransportBoundary();
+  connection.ready();
+  assert.deepEqual([asked, replies()], [0, []]);
+});
