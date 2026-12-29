@@ -477,6 +477,22 @@ export class McplServerConnection extends EventEmitter {
    *  grant cannot confer it — server params never decide admin authority. */
   allowHostCommands: NonNullable<McplServerConfig['allowHostCommands']> = false;
 
+  /** The methods named in {@link answerRequests}. */
+  private ownRequests: ReadonlySet<string> = new Set();
+
+  /**
+   * Requests by these methods, which are the server's own and none this host
+   * knows, reach the listeners of `server-request` as `({ method, params },
+   * responder)` instead of the answer -32601. For code that opened this
+   * connection itself and talks to a server it knows: no server config names
+   * them, so the framework's own connections answer as they always did. A
+   * method this host handles stays the host's whatever is named here. Each
+   * call replaces the names of the one before.
+   */
+  answerRequests(methods: readonly string[]): void {
+    this.ownRequests = new Set(methods);
+  }
+
   /**
    * The effective capability grant (§5.4) — the sole authorization
    * allowlist for this connection. Starts EMPTY: until the initial policy
@@ -1262,7 +1278,10 @@ export class McplServerConnection extends EventEmitter {
       // the command would buffer behind the very gate it is meant to open).
       // The allowHostCommands authority check lives on the emit pass path
       // below, so promotion does not widen who may issue commands.
-      || event === 'host-command';
+      || event === 'host-command'
+      // A request the opener of this connection said it answers itself
+      // (answerRequests): the server may send it while a call of the opener's runs.
+      || event === 'server-request';
   }
 
   private static isLifecycleEvent(event: string): boolean {
@@ -2619,6 +2638,11 @@ export class McplServerConnection extends EventEmitter {
     // the emit() override below — the one choke-point that live routing
     // and staged-buffer flushes share. See the comment there for why
     // rejecting here, at line receipt, was wrong for staged connections.
+
+    if (!eventName && requestId !== undefined && this.ownRequests.has(request.method)) {
+      this.dispatchInboundEvent('server-request', { method: request.method, params: request.params }, this.responderFor(requestId, epoch));
+      return;
+    }
 
     if (!eventName) {
       // §6.6: a request that will never be answered MUST get an error, so a
