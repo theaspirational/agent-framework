@@ -1,0 +1,1 @@
+- **Strategies:** a strategy can name the largest context budget that may be set live, with `contextBudgetMostTokens`. `agent_settings` and `updateAgentRuntimeSettings` refuse a larger one and say the limit. A larger one that was stored before is still restored at a start, so that the strategy can give it up and tell the agent.

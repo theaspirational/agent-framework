@@ -484,6 +484,11 @@ export class Agent {
     if (typeof asked !== 'number' || !Number.isFinite(asked)) return this.physicalWindowTokens;
     return Math.min(asked, this.physicalWindowTokens ?? Infinity);
   }
+  /** The largest context budget that anyone may set live: what the strategy names (`contextBudgetMostTokens`), or no limit. */
+  get contextBudgetMostTokens(): number | undefined {
+    const most = (this.contextManager.getStrategy() as { contextBudgetMostTokens?: number }).contextBudgetMostTokens;
+    return typeof most === 'number' && Number.isFinite(most) ? most : undefined;
+  }
   /** Per-agent context compile budget (input tokens). When unset, the
    * ContextManager's built-in default applies. reserveForResponse uses
    * this agent's maxTokens. */

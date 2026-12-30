@@ -11223,6 +11223,10 @@ export class AgentFramework {
     const agent = this.agents.get(agentName);
     if (!agent) throw new Error(`Unknown agent: ${agentName}`);
     this.refuseRuntimeSettingsChangeUnderHold(agentName);
+    const most = agent.contextBudgetMostTokens;
+    if (patch.contextBudgetTokens !== undefined && most !== undefined && patch.contextBudgetTokens > most) {
+      throw new Error(`contextBudgetTokens can be ${most} at most: that is the hard limit set for the context of ${agentName}`);
+    }
     // Feasibility preflight — only a budget-bearing patch can wedge, and only
     // on the immediate path (a paced descent leaves the compile budget alone
     // and converges only as far as the folded floor allows). Boot restore

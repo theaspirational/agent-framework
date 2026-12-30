@@ -21,6 +21,27 @@ function strategy(): AutobiographicalStrategy {
 }
 
 describe('agent runtime settings', () => {
+it('refuses a budget over the most that the strategy names, and restores a larger one that was stored before', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-settings-most-'));
+  const open = (most?: number) => AgentFramework.create({
+    storePath: join(dir, 'store'), membrane, modules: [],
+    agents: [{ name: 'agent', model: 'test-model', systemPrompt: 'test', contextBudgetTokens: 100_000, maxTokens: 10_000,
+      strategy: Object.assign(strategy(), { contextBudgetMostTokens: most }) }],
+  });
+  try {
+    const free = await open();
+    assert.equal(free.updateAgentRuntimeSettings('agent', { contextBudgetTokens: 150_000 }).contextBudgetTokens, 150_000);
+    await free.stop();
+    const bound = await open(120_000);
+    assert.equal(bound.getAgentRuntimeSettings('agent').contextBudgetTokens, 150_000);
+    assert.throws(() => bound.updateAgentRuntimeSettings('agent', { contextBudgetTokens: 120_001 }), /can be 120000 at most: that is the hard limit set for the context of agent/);
+    assert.equal(bound.updateAgentRuntimeSettings('agent', { contextBudgetTokens: 120_000 }).contextBudgetTokens, 120_000);
+    await bound.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it('agent_settings is one typed tool for the hot runtime surface', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agent-settings-'));
   const framework = await AgentFramework.create({
