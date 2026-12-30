@@ -1436,11 +1436,31 @@ export class Agent {
   private async compileUnpinningOnRefusal(compile: () => Promise<CompileResult>): Promise<CompileResult> {
     const pinned = this.holdsTurnInputsPin();
     try {
-      return await compile();
+      return await this.compileAfterCompaction(compile);
     } catch (error) {
       if ((error as { name?: unknown } | null)?.name !== 'OverBudgetError' || !pinned || !this.unpinTurnInputs()) throw error;
       console.error(`[turn-inputs] ${this.name}: the compile refused with the turn's inputs pinned, so they are unpinned and it compiles again`);
       return compile();
+    }
+  }
+
+  /**
+   * A short-lived agent has no budget hold to wait in, and a compile refused
+   * while its strategy compacts would end its run. A strategy that says so
+   * (`compileWaitsForCompaction`) has the compile wait for that work instead
+   * and try again, a few times at most.
+   */
+  private async compileAfterCompaction(compile: () => Promise<CompileResult>): Promise<CompileResult> {
+    for (let waits = 0; ; waits++) {
+      try {
+        return await compile();
+      } catch (error) {
+        const strategy = this.contextManager.getStrategy() as { compileWaitsForCompaction?: boolean; checkReadiness?(): { pendingWork?: Promise<void> } };
+        const work = waits < 3 && strategy.compileWaitsForCompaction === true && (error as { name?: unknown } | null)?.name === 'OverBudgetError'
+          ? strategy.checkReadiness?.().pendingWork : undefined;
+        if (!work) throw error;
+        await work;
+      }
     }
   }
 

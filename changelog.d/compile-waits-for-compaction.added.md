@@ -1,0 +1,2 @@
+- **Strategies:** a compile that is refused while its strategy compacts can wait for that work and be made again, for an agent that has no budget hold to wait in, such as a subagent. A strategy asks for it with `compileWaitsForCompaction: true`.
+- **Private main round:** `openPrivateMainRound` no longer declines where a stored injection (recalled lessons, the subagents' status) changed since the agent's last request. The round goes without the change, which the next ordinary start stores as before.

@@ -10541,7 +10541,8 @@ export class AgentFramework {
     const afterGather = owned() ?? (this.hasBeforeInferenceHookServers() ? 'an MCPL beforeInference hook server would observe the round' : null);
     if (afterGather) return decline(afterGather);
     const plan = this.planInjectionStores(agent, injections);
-    if (plan && plan.rows.length > 0) return decline('an ordinary start would first store a changed injection');
+    // What the next ordinary start would store first is left out of the round: nothing stores it before then, and the round
+    // stands on the window the agent was last shown.
     if (plan) {
       const placed = new Set(plan.leftAt);
       const left = (injections ?? []).filter((_, at) => placed.has(at));
@@ -28079,8 +28080,10 @@ export class AgentFramework {
     // An agent that shares its source's context (a reader fork) shares its
     // source's words too: its tool block is the source's prefix, and a
     // sentence that differed would send the whole window uncached.
-    const inherit = this.registry.get(who)?.inherit;
-    if (inherit?.mode === 'shared' && inherit.from !== who) return this.holdsChannelTrafficForTools(inherit.from);
+    // One that has a copy of it does where it also goes out under its source's name, which is how it asks for that prefix.
+    const record = this.registry.get(who), inherit = record?.inherit;
+    const sharesPrefix = inherit?.mode === 'shared' || (record?.presentAs !== undefined && record.presentAs !== who);
+    if (inherit && sharesPrefix && inherit.from !== who) return this.holdsChannelTrafficForTools(inherit.from);
     if (this.conversationRouter) return false;
     return this.residentHoldsTraffic(who);
   }

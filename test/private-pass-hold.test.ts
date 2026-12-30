@@ -93,6 +93,24 @@ describe('private pass hold on ordinary starts (openPrivateMainRound holdOrdinar
   const ordinaryCalls = (): NormalizedRequest[] => membrane.calls.filter((r) => !isPrivate(r));
   const privateCalls = (): NormalizedRequest[] => membrane.calls.filter(isPrivate);
 
+  it('opens with an injection that changed since the last request left out, and stores none', async () => {
+    let lesson = 'LESSON one';
+    const lessons = { ...ingress, name: 'lessons', onProcess: async () => ({}),
+      gatherContext: async () => [{ namespace: 'lessons', position: 'afterUser', content: [{ type: 'text', text: lesson }] }] } as unknown as Module;
+    membrane.pushResponse(createMockResponse([{ type: 'text', text: 'hi' }]));
+    const f = await boot(undefined, [lessons]);
+    f.pushEvent({ type: 'external-message', source: 'test', content: [{ type: 'text', text: 'hello' }], metadata: {}, triggerInference: true } as unknown as ProcessEvent);
+    await until(() => f.getHostModeStatus().activeTurns === 0 && texts(membrane.calls[0] ?? {} as NormalizedRequest)?.includes('LESSON one'), 'the first turn');
+    lesson = 'LESSON two';
+    const stored = f.getAgent('scout')!.getContextManager().getMessageCount();
+    const pass = await f.openPrivateMainRound('scout');
+    assert.ok(pass.ok, pass.ok ? '' : pass.declined);
+    await pass.send(tail(1), drain);
+    const sent = texts(privateCalls()[0]!);
+    assert.ok(sent.includes('LESSON one') && !sent.includes('LESSON two'), sent);
+    assert.equal(f.getAgent('scout')!.getContextManager().getMessageCount(), stored);
+  });
+
   it('holds a wake that arrives during the pass (sends and the gap between them run), then starts it once released, with no further inbound', async () => {
     const f = await boot();
     const pass = await f.openPrivateMainRound('scout', { holdOrdinaryStarts: { timeoutMs: 10_000 } });
