@@ -473,6 +473,17 @@ export class Agent {
   maxStreamTokens: number;
   /** Provider hard context cap (see AgentConfig.physicalWindowTokens). */
   readonly physicalWindowTokens?: number;
+  /**
+   * What a stream's next round may come to before the stream goes through a
+   * fresh compile: the model's window, or less where the strategy says so
+   * (`streamWindowTokens`), since rounds add to a request that nothing
+   * compacts until the next compile.
+   */
+  get streamWindowTokens(): number | undefined {
+    const asked = (this.contextManager.getStrategy() as { streamWindowTokens?: number }).streamWindowTokens;
+    if (typeof asked !== 'number' || !Number.isFinite(asked)) return this.physicalWindowTokens;
+    return Math.min(asked, this.physicalWindowTokens ?? Infinity);
+  }
   /** Per-agent context compile budget (input tokens). When unset, the
    * ContextManager's built-in default applies. reserveForResponse uses
    * this agent's maxTokens. */

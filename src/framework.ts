@@ -21228,7 +21228,7 @@ export class AgentFramework {
           // reasoning out of the request mid-step. The window projection below still breaks the stream before a
           // request the window can't hold (issue #92).
           const overBudget = currentState.stream
-            && !(agent.thinkingBindingOption() !== undefined && agent.physicalWindowTokens !== undefined)
+            && !(agent.thinkingBindingOption() !== undefined && agent.streamWindowTokens !== undefined)
             && agent.lastStreamInputTokens > 0
             && agent.lastStreamInputTokens > agent.maxStreamTokens;
 
@@ -21251,7 +21251,7 @@ export class AgentFramework {
           // stream has reported a prompt: before then there is no figure to
           // project from.
           const projectedRealTokens = currentState.stream
-            && agent.physicalWindowTokens !== undefined
+            && agent.streamWindowTokens !== undefined
             && agent.lastStreamRealInputTokens > 0
             ? agent.lastStreamRealInputTokens
               + agent.lastStreamOutputTokens
@@ -21259,7 +21259,7 @@ export class AgentFramework {
               + estimateAppendedRoundTokens(membraneResults, midTurnInjections)
               + agent.maxTokens
             : 0;
-          const overPhysical = projectedRealTokens > (agent.physicalWindowTokens ?? Infinity);
+          const overPhysical = projectedRealTokens > (agent.streamWindowTokens ?? Infinity);
 
           // Under `speech.locus: 'delivery'` incoming traffic never moves the
           // pin — so when someone addresses the agent mid-turn from another
@@ -21444,13 +21444,13 @@ export class AgentFramework {
               // established label for existing consumers.
               reason: overBudget ? 'context_budget' : 'physical_window',
               inputTokens: overBudget ? agent.lastStreamInputTokens : projectedRealTokens,
-              budget: overBudget ? agent.maxStreamTokens : (agent.physicalWindowTokens ?? 0),
+              budget: overBudget ? agent.maxStreamTokens : (agent.streamWindowTokens ?? 0),
             });
           } else if (currentState.stream) {
             // What this round appends is in the next call's prompt. If that
             // call reports no prompt, the next boundary projects it from the
             // growth since the last call that did.
-            if (agent.physicalWindowTokens !== undefined) {
+            if (agent.streamWindowTokens !== undefined) {
               agent.lastStreamUnreportedTokens += estimateAppendedRoundTokens(membraneResults, midTurnInjections);
             }
             // Streaming path: convert results and resume the stream.

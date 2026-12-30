@@ -38,3 +38,10 @@ test('it is refused as before for any other strategy, and after three waits', as
     assert.deepEqual(counts(), expected);
   }
 });
+
+test('a stream goes through a compile at the size its strategy names, and at the window of the model at the latest', () => {
+  const at = (asked: number | undefined, physicalWindowTokens?: number) =>
+    new Agent({ name: 'helper', model: 'm', systemPrompt: '', ...(physicalWindowTokens !== undefined ? { physicalWindowTokens } : {}) },
+      { getStrategy: () => ({ streamWindowTokens: asked }) } as never, {} as never).streamWindowTokens;
+  assert.deepEqual([at(undefined), at(undefined, 200), at(100), at(100, 200), at(300, 200)], [undefined, 200, 100, 100, 200]);
+});
