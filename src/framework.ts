@@ -15,6 +15,7 @@ import {
 import { JsStore } from '@animalabs/chronicle';
 import type { Membrane, ContentBlock, NormalizedMessage, NormalizedRequest, NormalizedResponse, YieldingStream, DetailedUsage, ToolParameter, ToolResult as MembraneToolResult, ToolResultContentBlock, StreamEvent } from '@animalabs/membrane';
 import { MembraneError } from '@animalabs/membrane';
+import { markRequestOrigin, requestOriginOf, type RequestOrigin } from './request-origin.js';
 import { classifyFailure, retryDecision, MEMBRANE_RETRY_SETTINGS, type RetryClass, type RetrySettings } from '@animalabs/membrane/retry';
 import { deadlineCut, isDeadlineExpiry, resolveInferenceBounds, wholeCallMs, type InferenceBounds } from './inference-bounds.js';
 import { boundFailureText, compileRefusalType, failureWords, FAILURE_TEXT_MAX_CHARS, houseReason, isMembraneError, PROVIDER_ERROR_CODE_MAX_CHARS } from './failure-text.js';
@@ -7913,7 +7914,7 @@ export class AgentFramework {
   }
 
   private auxiliaryMembraneFor(agentName: string): Membrane {
-    return this.membraneAdmitting((run, model) => this.withAuxiliaryAdmission(agentName, run, model));
+    return this.membraneAdmitting((run, model) => this.withAuxiliaryAdmission(agentName, run, model), { kind: 'side', by: 'context', agent: agentName });
   }
   private managerCallLanded(agentName: string): void {
     const hold = this.budgetHolds?.get(agentName);
@@ -7953,7 +7954,7 @@ export class AgentFramework {
         if (model !== undefined && error instanceof Error) this.recordProviderWait(agentName, model, error);
         throw error;
       }
-    });
+    }, { kind: 'side', by: 'judge', agent: agentName });
   }
   /**
    * A conversation agent's auxiliary calls (its context manager's
@@ -7983,14 +7984,14 @@ export class AgentFramework {
       }
       this.managerCallLanded(agentName);
       return result;
-    });
+    }, { kind: 'side', by: 'context', agent: agentName });
   }
   private ephemeralAuxiliaryMembraneFor(agentName: string, release: ManagerRelease): Membrane {
     return this.withdrawnOnceReleased(this.membraneAdmitting(async (run) => {
       this.withdrawMaintenanceUnderSurgery();
       this.withdrawMaintenanceWhenStopping(agentName);
       return run();
-    }), agentName, release);
+    }, { kind: 'side', by: 'context', agent: agentName }), agentName, release);
   }
   private withdrawnOnceReleased(membrane: Membrane, agentName: string, release: ManagerRelease): Membrane {
     const target = membrane as unknown as Record<PropertyKey, unknown>;
@@ -8042,8 +8043,9 @@ export class AgentFramework {
     for (const contextManager of alive) this.closeManager(contextManager);
   }
   /** The framework's membrane, with each complete() call passed through
-   *  `admit` along with the model it names. */
-  private membraneAdmitting(admit: (run: () => Promise<unknown>, model: string | undefined) => Promise<unknown>): Membrane {
+   *  `admit` along with the model it names, and marked with `origin` where
+   *  its caller marked it with none. */
+  private membraneAdmitting(admit: (run: () => Promise<unknown>, model: string | undefined) => Promise<unknown>, origin?: RequestOrigin): Membrane {
     const target = this.membrane as unknown as Record<PropertyKey, unknown>;
     return new Proxy(target, { get: (obj, prop, receiver) => {
       const value = Reflect.get(obj, prop, receiver);
@@ -8051,6 +8053,7 @@ export class AgentFramework {
         return (...args: unknown[]) => {
           const config = (args[0] as { config?: { model?: unknown; maxTokens?: unknown } } | undefined)?.config;
           const model = config?.model;
+          if (origin && args[0] && !requestOriginOf(args[0] as Partial<NormalizedRequest>)) markRequestOrigin(args[0] as Partial<NormalizedRequest>, origin);
           const options = args[1] as { progressTimeoutMs?: unknown } | undefined;
           const bounds = this.inferenceBounds;
           const sent = bounds !== null && options?.progressTimeoutMs === undefined

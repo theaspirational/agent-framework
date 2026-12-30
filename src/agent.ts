@@ -2,6 +2,7 @@ import { NOTICE_TAG } from './notice-tags.js';
 import { heartbeatToolAlias } from './heartbeat/heartbeat.js';
 import type { Membrane, NormalizedMessage, NormalizedRequest, ContentBlock, ThinkingBindingEntry, YieldingStream } from '@animalabs/membrane';
 import { isAbortedResponse } from '@animalabs/membrane';
+import { markRequestOrigin } from './request-origin.js';
 import { streamBounds, type InferenceBounds } from './inference-bounds.js';
 import type { CacheWireReceipt, KvUnifiedRequestHooks } from './kv-unified-wire.js';
 import { ToolResultGuard } from './tool-result-guard.js';
@@ -2695,7 +2696,7 @@ export class Agent {
    */
   private openRound(request: NormalizedRequest, options: Pick<ActivationRequestOptions, 'membraneRetries' | 'inferenceBounds'>): YieldingStream {
     const agent = this;
-    return this.membrane.streamYielding(request, {
+    return this.membrane.streamYielding(markRequestOrigin(request, { kind: 'agent', agent: this.name }), {
       emitTokens: true,
       emitBlocks: false,
       emitUsage: true,
@@ -3039,7 +3040,7 @@ export class Agent {
   ): Promise<InferenceResult> {
     let response = signal?.aborted
       ? { aborted: true as const, reason: 'user' as const }
-      : await this.membrane.stream(request, { signal });
+      : await this.membrane.stream(markRequestOrigin(request, { kind: 'agent', agent: this.name }), { signal });
     // Usage of a refused attempt abandoned by the guard; it was billed and
     // is added to the retry's usage below rather than overwritten.
     let abandonedUsage: { inputTokens: number; outputTokens: number } | undefined;
@@ -3056,7 +3057,7 @@ export class Agent {
         const retry = await reassemble();
         response = signal?.aborted
           ? { aborted: true, reason: 'user', partialUsage: response.usage }
-          : await this.membrane.stream(retry, { signal });
+          : await this.membrane.stream(markRequestOrigin(retry, { kind: 'agent', agent: this.name }), { signal });
       }
     }
 

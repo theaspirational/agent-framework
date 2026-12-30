@@ -29,6 +29,7 @@ export {
   type CompactPrivateTailOptions,
   type PrivateTailCompaction,
 } from './private-round-compaction.js';
+export { markRequestOrigin, requestOriginOf, type RequestOrigin } from './request-origin.js';
 export { FLAT_MINIMUM_MS, type InferenceBoundsOptions } from './inference-bounds.js';
 export { storedInjectionMarkOf, type StoredInjectionMark } from './stored-injections.js';
 export type { StartStreamResult } from './agent.js';

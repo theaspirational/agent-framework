@@ -8,6 +8,7 @@
  * Spec reference: Section 11 (Server-Initiated Inference).
  */
 
+import { markRequestOrigin } from '../request-origin.js';
 import type {
   Membrane,
   ContentBlock,
@@ -361,14 +362,14 @@ export class InferenceRouter {
       content: [{ type: 'text' as const, text: msg.content }],
     }));
 
-    const request: NormalizedRequest = {
+    const request: NormalizedRequest = markRequestOrigin({
       messages,
       config: {
         model,
         maxTokens: params.preferences?.maxTokens ?? DEFAULT_MAX_TOKENS,
         temperature: params.preferences?.temperature,
       },
-    };
+    }, { kind: 'side', by: `server:${serverId}` });
 
     if (stopAnswered) return;
     try {
