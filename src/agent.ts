@@ -2773,8 +2773,9 @@ export class Agent {
     const guard = this.toolResultGuard;
     if (!guard.idle || guard.hasPending || guard.recovering) return 'the tool-result guard has pending, recovering or unrecorded work';
     const strategy = (this.contextManager as unknown as { getStrategy?: () => unknown }).getStrategy?.() as
-      { isKvUnifiedEnabled?: () => boolean } | undefined;
-    if (strategy?.isKvUnifiedEnabled?.() === true) return 'kv-unified receipts are enabled';
+      { isKvUnifiedEnabled?: () => boolean; assemblesPrivateRounds?: boolean } | undefined;
+    // A private round opens no receipt flight. A strategy that lays its own private requests out says that it knows.
+    if (strategy?.isKvUnifiedEnabled?.() === true && strategy.assemblesPrivateRounds !== true) return 'kv-unified receipts are enabled';
     if (this.kvOpenQueue && this.kvOpenQueue.length > 0) return 'kv-unified receipts are open';
     if (this.restoredAtOnce) return 'a restored context budget is not yet proven by a sent compile';
     if (this.compilesRunning.size > 0) return 'a compile at the live budget is running';
