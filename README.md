@@ -153,7 +153,7 @@ Each agent has a `ContextManager` (from `@connectome/context-manager`) that main
 
 A turn keeps the messages it opened with whole: at a start that opens a turn, the framework pins raw (`pinRange`, named `agent-framework:turn-inputs`) the rows of the agent's window (#291) that it sees after both the newest of its own messages there and its consumed watermark, in the window's order, starting at the first such row that holds more than tool results, and removes the pin when the turn ends. Those are the rows presented to it since the mark, a row stored before the mark and presented after it included, and a row presented to it again, also when the mark was taken before its window was written down; a row stored and not yet presented is in neither its window nor the pin. The pinned rows' tokens count against the budget. If a committing compile refuses as over budget with the pin held, the pin is removed and the compile runs once more, so the turn goes on as it would have without it. A silent heartbeat tick pins nothing, and neither does a strategy without pins, or an agent whose configuration sets `turnInputsPin: false`.
 
-Before inference, modules and MCPL hooks can inject additional context via `gatherContext()`. An `afterUser` injection is stored in the agent's window, as the message `compile()` would have placed after the last user message, so it stays where the agent saw it: the replies after it keep their thinking, and the cache keeps the turns before it. A source's unchanged content isn't stored again while the copy the agent will read as current has it whole: the one its last request held, or a newer one a start stored whose compile then didn't record (it threw, or the start failed before it); once a fold has summarized it or the strategy's window has passed it, it's stored again, as one more row. Where a changed one lands right after the agent's own latest message, with no one else's message between, `[Continue]` still ends the request, after it. A stored row is history to the strategy, capped, sharded, budgeted and folded like any message. Its metadata carries `system: true`, `kind: 'context-injection'` and `contextInjection: { agent, namespace, contentHash, part, parts }`, which `storedInjectionMarkOf` reads, and every other agent's view leaves it out. A module's injection can set `placedEachCompile: true` to be placed by `compile()` at each start instead, near the end, at the cost of the thinking of every reply after its old place.
+Before inference, modules and MCPL hooks can inject additional context via `gatherContext()`. An `afterUser` injection is stored in the agent's window, as the message `compile()` would have placed after the last user message, so it stays where the agent saw it: the replies after it keep their thinking, and the cache keeps the turns before it. A source's unchanged content isn't stored again while the copy the agent will read as current has it whole: the one its last request held, or a newer one a start stored whose compile then didn't record (it threw, or the start failed before it); once a fold has summarized it or the strategy's window has passed it, it's stored again, as one more row. Where a changed one lands right after the agent's own latest message, with no one else's message between, `[Continue]` still ends the request, after it. A stored row is history to the strategy, capped, sharded, budgeted and folded like any message. Its metadata carries `system: true`, `kind: 'context-injection'` and `contextInjection: { agent, namespace, contentHash, part, parts, source? }`, which `storedInjectionMarkOf` reads, and every other agent's view leaves it out. `source` is the `{ id, revision? }` an injection gives in `metadata.source`, kept on every row of it, shards included, so a host can find where a record was placed without matching text; an id over 256 characters is dropped, and a revision over 128 is dropped with the id kept (`injectionSourceOf`). The same-content check compares sources too: the same text from another source id or revision is stored again. A module's injection can set `placedEachCompile: true` to be placed by `compile()` at each start instead, near the end, at the cost of the thinking of every reply after its old place.
 
 #### Floating cache marker for tool loops
 
@@ -645,6 +645,42 @@ written whole, emptying the journal, once the journal has grown to the
 state's size, after a write that failed, after a branch move, at a clean
 stop, and at a start that finds changes since. Audit lines are
 `mcpl:coalescing` trace events.
+
+#### Streamed tool input (RFC-017 draft)
+
+The host advertises `toolInput.streaming`. A server that advertises it too,
+and declares `_meta["mcpl/streamInput"]: "<argument>"` on a tool, is sent
+that top-level string argument as the model writes the call, before the call
+exists: `tools/input/chunk` notifications (`toolCallId`, the server's tool
+`name`, a per-call `index`, the `argument`, its next decoded `delta`, `last`
+on the chunk that completes the argument, and on index 0 the call's other
+`arguments` that were complete before the declared one began; one written
+after it is known only at the call). Every
+stream that sent a chunk ends once. The call ends it when it follows: its
+`tools/call` carries `_meta["mcpl/toolCallId"]`, and its `arguments` are the
+authority. Otherwise `tools/input/abort` ends it: the attempt was refused and
+retried, the response ended without the call, or the host didn't run it.
+
+Chunks go out only for a tool the agent may call, on a serving connection
+whose grant has the path, and never for a dynamic tool called directly.
+That is rechecked at each fragment: when it stops holding while the argument
+is being written, the stream is aborted and the call, if it is still sent, is
+an ordinary one. Once the argument is complete the call ends the stream as
+usual. `disabledCapabilities: ['toolInput.streaming']` turns it
+off for a server. The tool is sent to the provider with membrane's
+`eagerInputStreaming` (Anthropic's `eager_input_streaming`), and a turn asks
+membrane for argument fragments only when it offers such a tool. Native tool
+mode with membrane's Anthropic or Bedrock adapter only: elsewhere the call
+arrives whole, as before. So it does on a membrane before 0.10.0, which
+reports no fragments. A membrane before `ToolDefinition.eagerInputStreaming`
+reports them without asking the provider for eager input, so an argument
+arrives in one chunk, just before the call. Fragments are never traced.
+
+A round the tool result guard may still discard streams nothing. With the
+guard on for an agent (`toolResultGuard`), that is every round that follows
+a tool result: the results stay pending until the next round is accepted.
+So only a call in the first round of a turn streams there, and a later one
+arrives whole.
 
 #### Tool presence and toolsets (RFC-014)
 
